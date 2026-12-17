@@ -26,6 +26,9 @@ export async function ensureChapterHierarchySchema(): Promise<void> {
     await prisma.$executeRawUnsafe(`
       ALTER TABLE "Chapter" ADD COLUMN IF NOT EXISTS "parentId" TEXT;
     `);
+    await prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "Chapter_ueId_order_idx" ON "Chapter"("ueId", "order");
+    `);
     chapterHierarchySchemaEnsured = true;
   } catch (err) {
     console.warn("[ChapterHierarchy] Schema check warning:", err);

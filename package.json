@@ -16,7 +16,10 @@
     "@prisma/client": "5.22.0",
     "bcryptjs": "^2.4.3",
     "clsx": "^2.1.1",
+    "docx-preview": "^0.4.1",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.454.0",
+    "mammoth": "^1.13.1",
     "next": "14.2.35",
     "next-auth": "5.0.0-beta.25",
     "pdf-parse": "^1.1.1",
@@ -26,6 +29,7 @@
     "socket.io": "^4.8.1",
     "socket.io-client": "^4.8.1",
     "tailwind-merge": "^2.5.4",
+    "tesseract.js": "^7.0.0",
     "tldraw": "2.4.6"
   },
   "devDependencies": {

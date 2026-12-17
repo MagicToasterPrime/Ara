@@ -10,6 +10,7 @@ const execFileAsync = promisify(execFile);
 export interface OcrToolsStatus {
   available: boolean;
   hasPdftoppm: boolean;
+  hasPdfimages: boolean;
   hasTesseract: boolean;
 }
 
@@ -29,9 +30,17 @@ async function commandExists(bin: string, args: string[]): Promise<boolean> {
     await execFileAsync(bin, args, { timeout: 5000 });
     return true;
   } catch (err) {
-    // Some CLI tools exit non-zero on help flags; ENOENT means binary is missing
-    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-      return false;
+    // Some CLI tools (e.g. pdftoppm -v / pdfimages -v on some builds) write version info to stderr and exit non-zero
+    if (err && typeof err === "object") {
+      const code = "code" in err ? (err as { code?: unknown }).code : undefined;
+      if (code === "ENOENT") return false;
+      const stdout =
+        "stdout" in err ? String((err as { stdout?: unknown }).stdout || "") : "";
+      const stderr =
+        "stderr" in err ? String((err as { stderr?: unknown }).stderr || "") : "";
+      if (stdout.trim().length > 0 || stderr.trim().length > 0) {
+        return true;
+      }
     }
     return false;
   }
@@ -43,14 +52,16 @@ export async function checkOcrToolsAvailable(): Promise<OcrToolsStatus> {
     return cached.status;
   }
 
-  const [hasPdftoppm, hasTesseract] = await Promise.all([
+  const [hasPdftoppm, hasPdfimages, hasTesseract] = await Promise.all([
     commandExists("pdftoppm", ["-v"]),
+    commandExists("pdfimages", ["-v"]),
     commandExists("tesseract", ["--version"]),
   ]);
 
   const status: OcrToolsStatus = {
     available: hasPdftoppm && hasTesseract,
     hasPdftoppm,
+    hasPdfimages,
     hasTesseract,
   };
   globalForOcr.__araOcrToolsCache = { status, checkedAt: Date.now() };

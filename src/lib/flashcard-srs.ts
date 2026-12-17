@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { buildFlashcardKey } from "@/lib/artifact-export";
+import type { SpoilerMaskRect } from "@/lib/quiz-types";
 import type { FlashcardsPayload } from "@/lib/studio";
 
 export { buildFlashcardKey };
@@ -36,6 +37,8 @@ export interface DueFlashcardEntry {
   tag: string;
   front: string;
   back: string;
+  imageUrl?: string;
+  spoilerMasks?: SpoilerMaskRect[];
   repetitions: number;
   intervalDays: number;
   nextReviewDate: string;
@@ -369,6 +372,8 @@ export async function getUserGlobalFlashcardSrsSummary(
           tag: match.tag || "NOTION",
           front: match.front,
           back: match.back,
+          imageUrl: match.imageUrl,
+          spoilerMasks: match.spoilerMasks,
           repetitions: Number(row.repetitions || 0),
           intervalDays: Number(row.intervalDays || 0),
           nextReviewDate: row.nextReviewDate,

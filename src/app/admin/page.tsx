@@ -14,6 +14,7 @@ import {
   Database,
   Flame,
   Flag,
+  FolderUp,
   HardDrive,
   KeyRound,
   ListChecks,
@@ -35,6 +36,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { BulkUeImportModal } from "@/components/BulkUeImportModal";
 import {
   ANNOUNCEMENT_VARIANT_LIST,
   ANNOUNCEMENT_VARIANTS,
@@ -260,6 +262,7 @@ export default function AdminPage() {
   const [regeneratingDocId, setRegeneratingDocId] = useState<string | null>(
     null
   );
+  const [bulkUeImportOpen, setBulkUeImportOpen] = useState(false);
 
   // UE Form
   const [editingUeId, setEditingUeId] = useState<string | null>(null);
@@ -951,10 +954,10 @@ export default function AdminPage() {
         {/* Page Header */}
         <div className="border-b border-border pb-4">
           <h1 className="text-lg font-bold uppercase tracking-tight text-ink">
-            CONSOLE DE GOUVERNANCE &amp; SANTÉ SYSTÈME
+            Console Admin
           </h1>
           <p className="font-mono text-[11px] uppercase tracking-wider text-stone">
-            [ PILOTAGE YEAR_ADMIN · CRUD UE · NOMINATION UE_MANAGER · INDEXATION RAG ]
+            Système · Utilisateurs · UE · RAG
           </p>
         </div>
 
@@ -1036,7 +1039,7 @@ export default function AdminPage() {
                 >
                   <div className="mb-2 flex items-center justify-between">
                     <span className="font-mono text-[11px] uppercase tracking-wider text-stone">
-                      STOCKAGE LOCAL PDF
+                      Stockage local
                     </span>
                     <HardDrive className="h-4 w-4 text-stone" />
                   </div>
@@ -1062,7 +1065,7 @@ export default function AdminPage() {
                   </div>
                   <p className="font-mono text-sm font-bold text-ink">
                     {health.stats.indexedDocumentCount} /{" "}
-                    {health.stats.documentCount} PDF INDEXÉS
+                    {health.stats.documentCount} documents indexés
                   </p>
                   <p className="mt-2 font-mono text-[10px] uppercase tracking-wider text-stone">
                     {health.stats.chunkCount} CHUNKS · {health.stats.userCount}{" "}
@@ -2286,7 +2289,7 @@ export default function AdminPage() {
 
                           <div className="flex shrink-0 items-center gap-1.5">
                             <Link
-                              href={`/ues/${doc.ueId}?doc=${doc.documentId}`}
+                              href={`/ue/${doc.ueId}?doc=${doc.documentId}`}
                               className="inline-flex min-h-[36px] items-center border border-border bg-card px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink"
                             >
                               OUVRIR
@@ -2370,7 +2373,7 @@ export default function AdminPage() {
                           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                             {rep.ueId && (
                               <Link
-                                href={`/ues/${rep.ueId}${
+                                href={`/ue/${rep.ueId}${
                                   rep.documentId
                                     ? `?doc=${rep.documentId}`
                                     : ""
@@ -2658,9 +2661,19 @@ export default function AdminPage() {
 
         {/* Section 3: CRUD UE */}
         <section className="space-y-4">
-          <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-            03 / CRÉATION &amp; GESTION DES UNITÉS D&apos;ENSEIGNEMENT
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
+              03 / Gestion des UE
+            </h2>
+            <button
+              type="button"
+              onClick={() => setBulkUeImportOpen(true)}
+              className="inline-flex items-center gap-1.5 border border-ink bg-card px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider text-ink hover:bg-pinned"
+            >
+              <FolderUp className="h-3.5 w-3.5" />
+              <span>Importer une UE (Dossier)</span>
+            </button>
+          </div>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
             {/* UE Form */}
@@ -3163,6 +3176,15 @@ export default function AdminPage() {
           </div>
         </section>
       </div>
+
+      <BulkUeImportModal
+        isOpen={bulkUeImportOpen}
+        isYearAdmin={isYearAdmin}
+        defaultClassLevel={session?.user?.classLevel || "VET2"}
+        existingUes={ues}
+        onClose={() => setBulkUeImportOpen(false)}
+        onCompleted={fetchAdminData}
+      />
     </AppShell>
   );
 }

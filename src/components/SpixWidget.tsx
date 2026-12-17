@@ -7,6 +7,7 @@ import {
   BookOpen,
   FileCode2,
   FileText,
+  Image as ImageIcon,
   Layers,
   ListChecks,
   Loader2,
@@ -17,7 +18,11 @@ import {
 } from "lucide-react";
 import { useSpix } from "@/components/SpixContext";
 import { StudioArtifactViewer } from "@/components/StudioArtifactViewer";
-import { renderPdfPageToDataUrl } from "@/lib/pdf-client";
+import { getFileKind } from "@/lib/file-types";
+import {
+  extractIllustratedPdfPagesForAi,
+  renderPdfPageToDataUrl,
+} from "@/lib/pdf-client";
 import { requestStudioArtifactStream } from "@/lib/studio-stream-client";
 import type {
   PageImageInput,
@@ -84,7 +89,7 @@ export function SpixWidget() {
     let active = true;
     async function fetchStatus() {
       try {
-        const res = await fetch("/api/system/health", { cache: "no-store" });
+        const res = await fetch("/api/system/health?lite=1", { cache: "no-store" });
         if (!res.ok) return;
         const data = (await res.json()) as {
           ollama?: {
@@ -173,7 +178,8 @@ export function SpixWidget() {
 
   async function triggerStudio(
     kind: StudioArtifactKind,
-    customPrompt?: string
+    customPrompt?: string,
+    visualMode: "AUTO" | "VISUAL_PRIORITY" = "AUTO"
   ) {
     if (isStreaming) return;
     if (!userAiAndSpixEnabled) {
@@ -186,16 +192,18 @@ export function SpixWidget() {
 
     const scopeLabel =
       effectiveScope === "DOCUMENT"
-        ? `COURS · ${pageContext.fileName || pageContext.documentTitle} (P.${pageContext.currentPage || 1})`
+        ? `${pageContext.fileName || pageContext.documentTitle} · P.${pageContext.currentPage || 1}`
         : effectiveScope === "UE"
-        ? `UE · ${pageContext.ueCode || "MATIÈRE"}`
-        : "PROMO GLOBALE";
+        ? `${pageContext.ueCode || "UE"}`
+        : "Global";
 
     const kindActionName =
       kind === "SVG_DIAGRAM"
         ? "Générer un schéma vectoriel .svg"
         : kind === "FLASHCARDS"
         ? "Générer un paquet de flashcards complètes"
+        : kind === "QUIZ" && visualMode === "VISUAL_PRIORITY"
+        ? "Générer un quiz visuel & schémas à légender"
         : kind === "QUIZ"
         ? "Générer un quiz complet"
         : "Générer une fiche de révision complète";
@@ -222,19 +230,41 @@ export function SpixWidget() {
 
     try {
       const pageImagesBase64: PageImageInput[] = [];
-      if (effectiveScope === "DOCUMENT" && pageContext.documentId) {
-        const pageNum = pageContext.currentPage || 1;
-        const dataUrl = await renderPdfPageToDataUrl(
-          pageContext.documentId,
-          pageNum,
-          900
-        );
-        if (dataUrl) {
-          pageImagesBase64.push({
-            pageNumber: pageNum,
-            documentTitle: pageContext.documentTitle,
-            base64: dataUrl,
-          });
+      if (
+        effectiveScope === "DOCUMENT" &&
+        pageContext.documentId &&
+        getFileKind(pageContext.fileName || "") === "PDF"
+      ) {
+        if (visualMode === "VISUAL_PRIORITY" && kind === "QUIZ") {
+          const captures = await extractIllustratedPdfPagesForAi(
+            pageContext.documentId,
+            pageContext.documentTitle || pageContext.fileName || "Cours",
+            4
+          );
+          for (const cap of captures) {
+            pageImagesBase64.push({
+              pageNumber: cap.pageNumber,
+              documentId: cap.documentId,
+              documentTitle: cap.documentTitle,
+              base64: cap.base64,
+              pdfTextBoxes: cap.pdfTextBoxes,
+            });
+          }
+        } else {
+          const pageNum = pageContext.currentPage || 1;
+          const dataUrl = await renderPdfPageToDataUrl(
+            pageContext.documentId,
+            pageNum,
+            900
+          );
+          if (dataUrl) {
+            pageImagesBase64.push({
+              pageNumber: pageNum,
+              documentId: pageContext.documentId,
+              documentTitle: pageContext.documentTitle,
+              base64: dataUrl,
+            });
+          }
         }
       }
 
@@ -252,6 +282,7 @@ export function SpixWidget() {
           pageNumber:
             effectiveScope === "DOCUMENT" ? pageContext.currentPage : undefined,
           prompt: customPrompt?.trim() || undefined,
+          visualMode,
           pageImagesBase64,
         },
         (percent, label) => {
@@ -342,6 +373,15 @@ export function SpixWidget() {
       await triggerStudio("FLASHCARDS", trimmed);
       return;
     }
+    if (
+      !overrideCapture &&
+      /\b(cache|masque|l[eé]gend).*(sch[eé]ma|texte|image)|quiz.*(visuel|image|photo|race|sch[eé]ma)\b/i.test(
+        lower
+      )
+    ) {
+      await triggerStudio("QUIZ", trimmed, "VISUAL_PRIORITY");
+      return;
+    }
     if (!overrideCapture && /\b(quiz|qcm|qcu)\b/i.test(lower)) {
       await triggerStudio("QUIZ", trimmed);
       return;
@@ -351,10 +391,10 @@ export function SpixWidget() {
 
     const scopeLabel =
       effectiveScope === "DOCUMENT"
-        ? `COURS · ${pageContext.fileName || pageContext.documentTitle} (P.${pageContext.currentPage || 1})`
+        ? `${pageContext.fileName || pageContext.documentTitle} · P.${pageContext.currentPage || 1}`
         : effectiveScope === "UE"
-        ? `UE · ${pageContext.ueCode || "MATIÈRE"}`
-        : "PROMO GLOBALE";
+        ? `${pageContext.ueCode || "UE"}`
+        : "Global";
 
     const userTurn: ChatTurn = {
       id: `u-${Date.now()}`,
@@ -369,7 +409,7 @@ export function SpixWidget() {
       id: assistantId,
       role: "assistant",
       content: "",
-      statusText: "Recherche vectorielle dans tes cours...",
+      statusText: "Recherche...",
       sources: [],
     };
 
@@ -389,7 +429,11 @@ export function SpixWidget() {
           pageNumber: overrideCapture.pageNumber || pageContext.currentPage || 1,
           base64: overrideCapture.imageDataUrl,
         });
-      } else if (effectiveScope === "DOCUMENT" && pageContext.documentId) {
+      } else if (
+        effectiveScope === "DOCUMENT" &&
+        pageContext.documentId &&
+        getFileKind(pageContext.fileName || "") === "PDF"
+      ) {
         const pageNum = pageContext.currentPage || 1;
         const dataUrl = await renderPdfPageToDataUrl(
           pageContext.documentId,
@@ -465,7 +509,7 @@ export function SpixWidget() {
                     ? {
                         ...m,
                         sources: event.sources,
-                        statusText: `Extraits chargés (${event.sources!.length} sources) · Rédaction par ${ollamaModel}...`,
+                        statusText: `${event.sources!.length} source(s) · Rédaction...`,
                       }
                     : m
                 )
@@ -815,6 +859,15 @@ export function SpixWidget() {
               >
                 <ListChecks className="h-3 w-3" />
                 <span>+ QUIZ</span>
+              </button>
+              <button
+                type="button"
+                disabled={isStreaming || !userAiAndSpixEnabled}
+                onClick={() => triggerStudio("QUIZ", question, "VISUAL_PRIORITY")}
+                className="inline-flex items-center gap-1 border border-amber/70 bg-amber/15 px-2 py-1 font-mono text-[9px] uppercase tracking-wider text-ink hover:border-ink disabled:opacity-50"
+              >
+                <ImageIcon className="h-3 w-3 text-amber" />
+                <span>+ QUIZ VISUEL</span>
               </button>
               <button
                 type="button"

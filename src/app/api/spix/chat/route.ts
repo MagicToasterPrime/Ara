@@ -2,6 +2,10 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth";
 import {
+  extractCourseImagesFromDocument,
+  readExtractedImageBuffer,
+} from "@/lib/course-images";
+import {
   checkOllamaHealth,
   describeImageWithOllama,
   formatVectorLiteral,
@@ -12,6 +16,7 @@ import {
   OLLAMA_STRICT_SYSTEM_RULE,
   OLLAMA_TIMEOUT_MS,
   ollamaPostStream,
+  resolveOllamaVisionModel,
   withOllamaLock,
 } from "@/lib/ollama";
 import { getSystemSettings } from "@/lib/system-settings";
@@ -335,14 +340,81 @@ export async function POST(req: Request) {
       contextAwarenessLine = `L'étudiant travaille actuellement dans l'UE ${ctx.ueCode || ""} — ${ctx.ueTitle || ""}. Réponds en t'appuyant sur l'ensemble des cours officiels et notes de cette UE.`;
     }
 
-    let visualNote = "";
+    const { model } = getOllamaConfig();
+    const visionModel = resolveOllamaVisionModel(health);
+
+    let attachedImageBase64: string | null = null;
+    let attachedImageLabel = "";
+
     if (Array.isArray(body.pageImagesBase64) && body.pageImagesBase64.length > 0) {
-      const desc = await describeImageWithOllama(
-        body.pageImagesBase64[0].base64,
-        question
+      attachedImageBase64 = body.pageImagesBase64[0].base64.replace(
+        /^data:image\/[^;]+;base64,/,
+        ""
       );
+      attachedImageLabel = `PAGE ${body.pageImagesBase64[0].pageNumber}`;
+    } else {
+      const targetDocId = documentId || finalChunks[0]?.documentId;
+      const targetPage = currentPage || finalChunks[0]?.pageNumber;
+      if (targetDocId) {
+        try {
+          const docRow = await prisma.document.findUnique({
+            where: { id: targetDocId },
+            select: {
+              id: true,
+              title: true,
+              fileName: true,
+              mimeType: true,
+              localPath: true,
+              chapter: {
+                select: {
+                  title: true,
+                  ue: { select: { id: true, code: true, title: true } },
+                },
+              },
+            },
+          });
+          if (docRow) {
+            const imgs = await extractCourseImagesFromDocument({
+              id: docRow.id,
+              title: docRow.title,
+              fileName: docRow.fileName,
+              mimeType: docRow.mimeType,
+              localPath: docRow.localPath,
+              chapterTitle: docRow.chapter.title,
+              ueId: docRow.chapter.ue.id,
+              ueCode: docRow.chapter.ue.code,
+              ueTitle: docRow.chapter.ue.title,
+            });
+            const picked =
+              (targetPage
+                ? imgs.find((i) => i.pageNumber === targetPage)
+                : undefined) || imgs[0];
+            if (picked) {
+              const disk = await readExtractedImageBuffer(
+                picked.documentId,
+                picked.imageFileName
+              );
+              if (disk) {
+                attachedImageBase64 = disk.buffer.toString("base64");
+                attachedImageLabel = `${picked.fileName} · P.${picked.pageNumber}`;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal image attach miss
+        }
+      }
+    }
+
+    const useNativeMultimodal = Boolean(
+      attachedImageBase64 && visionModel && visionModel === model
+    );
+
+    let visualNote = "";
+    if (attachedImageBase64 && !useNativeMultimodal) {
+      const desc = await describeImageWithOllama(attachedImageBase64, question);
       if (desc) {
-        visualNote = `ANALYSE VISUELLE DE LA PAGE ${body.pageImagesBase64[0].pageNumber} :\n${desc}\n\n---\n\n`;
+        visualNote = `ANALYSE VISUELLE (${attachedImageLabel || "FIGURE"}) :\n${desc}\n\n---\n\n`;
       }
     }
 
@@ -376,8 +448,6 @@ CONSIGNES :
 
 EXTRAITS DOCUMENTAIRES :
 ${contextBlock}`;
-
-    const { model } = getOllamaConfig();
 
     // Acquire global sequential Ollama lock (concurrency = 1) for the lifetime of this stream
     let releaseLock: () => void = () => {};
@@ -414,7 +484,13 @@ ${contextBlock}`;
               role: m.role === "assistant" ? "assistant" : "user",
               content: m.content,
             })),
-            { role: "user", content: question },
+            {
+              role: "user",
+              content: question,
+              ...(useNativeMultimodal && attachedImageBase64
+                ? { images: [attachedImageBase64] }
+                : {}),
+            },
           ],
         },
         OLLAMA_TIMEOUT_MS,

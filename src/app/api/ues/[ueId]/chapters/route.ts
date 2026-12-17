@@ -2,13 +2,17 @@ import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
+import { deleteExtractedCourseImages } from "@/lib/course-images";
 import {
   detachChildChapters,
   getUeChapterHierarchyMap,
   parseThemeAndTitle,
   setChapterHierarchyMeta,
 } from "@/lib/chapter-hierarchy";
-import { resolveDocumentFilePath } from "@/lib/storage";
+import {
+  invalidateStorageStatsCache,
+  resolveDocumentFilePath,
+} from "@/lib/storage";
 
 export async function POST(
   req: Request,
@@ -209,7 +213,7 @@ export async function DELETE(
 
     const docs = await prisma.document.findMany({
       where: { chapterId, chapter: { ueId: params.ueId } },
-      select: { localPath: true },
+      select: { id: true, localPath: true },
     });
 
     await detachChildChapters(chapterId, params.ueId);
@@ -224,7 +228,9 @@ export async function DELETE(
       } catch {
         // Ignore missing files
       }
+      await deleteExtractedCourseImages(doc.id).catch(() => null);
     }
+    invalidateStorageStatsCache();
 
     return NextResponse.json({ deleted: true });
   } catch (error) {

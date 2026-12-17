@@ -1,8 +1,17 @@
+import { isLegendMatch, normalizeLegendForMatch } from "@/lib/question-grading";
+
 export type CustomQuestionType =
   | "IMAGE_OCCLUSION"
   | "QCU"
   | "QCM"
   | "FILL_BLANK";
+
+export interface SpoilerMaskRect {
+  xPercent: number;
+  yPercent: number;
+  wPercent: number;
+  hPercent: number;
+}
 
 export interface OcclusionMask {
   id: string;
@@ -19,8 +28,10 @@ export interface CustomQuizQuestion {
   type: CustomQuestionType;
   prompt: string;
   explanation?: string;
-  // IMAGE_OCCLUSION
+  // IMAGE_OCCLUSION & visual questions
   imageDataUrl?: string;
+  imageUrl?: string;
+  spoilerMasks?: SpoilerMaskRect[];
   sourceDocId?: string;
   sourcePageNumber?: number;
   masks?: OcclusionMask[];
@@ -34,11 +45,9 @@ export interface CustomQuizQuestion {
 }
 
 export function normalizeQuizText(input: string): string {
-  return input
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, " ");
+  return normalizeLegendForMatch(input);
+}
+
+export function isCustomLegendCorrect(given: string, expected: string): boolean {
+  return isLegendMatch(given, expected);
 }

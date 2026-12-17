@@ -23,6 +23,10 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { CommunityQuizSection } from "@/components/CommunityQuizSection";
+import {
+  InteractiveOcclusionPlayer,
+  QuestionVisualFigure,
+} from "@/components/InteractiveOcclusionPlayer";
 import { useSpix } from "@/components/SpixContext";
 import type { UserFlashcardSrsSummary } from "@/lib/flashcard-srs";
 import { isRevisionQuestionCorrect } from "@/lib/question-grading";
@@ -128,12 +132,13 @@ interface RevisionsPayload {
 }
 
 const TYPE_LABELS: Record<RevisionQuestion["type"], string> = {
-  QCU: "QCU · CHOIX UNIQUE",
-  QCM: "QCM · CHOIX MULTIPLES",
-  QROC: "QROC · RÉPONSE OUVERTE COURTE",
-  FLASHCARD: "FLASHCARD · RECTO / VERSO",
-  FILL_BLANK: "PHRASE À TROU",
-  IMAGE_POINT: "POINTAGE SUR IMAGE",
+  QCU: "QCU",
+  QCM: "QCM",
+  QROC: "QROC",
+  FLASHCARD: "Flashcard",
+  FILL_BLANK: "Texte à trou",
+  IMAGE_POINT: "Image",
+  IMAGE_OCCLUSION: "Schéma",
 };
 
 export default function RevisionsPage() {
@@ -384,11 +389,10 @@ export default function RevisionsPage() {
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
           <div>
             <h1 className="text-lg font-bold uppercase tracking-tight text-ink">
-              RÉVISIONS JOURNALIÈRES &amp; CLASSEMENT DE STREAK
+              Révisions
             </h1>
             <p className="font-mono text-[11px] uppercase tracking-wider text-stone">
-              [ QUIZ JOURNALIER COMMUN À TOUS · GÉNÉRÉ AUTOMATIQUEMENT À 06H00 ·
-              QCU · QCM · QROC · FLASHCARDS ]
+              Quiz du jour · Flashcards SRS · Carnet d&apos;erreurs
             </p>
           </div>
 
@@ -522,15 +526,10 @@ export default function RevisionsPage() {
                     QUIZ JOURNALIER MOMENTANÉMENT DÉSACTIVÉ
                   </p>
                   <h2 className="mt-2 text-lg font-bold uppercase tracking-tight text-ink">
-                    SÉANCE QUOTIDIENNE EN PAUSE PAR L&apos;ADMINISTRATION
+                    Quiz du jour en pause
                   </h2>
-                  <p className="mt-2 text-sm leading-relaxed text-stone">
-                    Le Responsable d&apos;Année a temporairement désactivé le
-                    quiz journalier de la promotion (par exemple pendant une
-                    phase de préparation intensive de contenus IA). Votre record
-                    personnel, vos points cumulés, votre Carnet d&apos;erreurs
-                    (SRS) et les Quiz communautaires ci-dessous restent
-                    pleinement accessibles.
+                  <p className="mt-1 text-sm text-stone">
+                    Vos flashcards SRS, carnet d&apos;erreurs et quiz promo restent actifs.
                   </p>
                   {isYearAdmin && (
                     <Link
@@ -551,14 +550,10 @@ export default function RevisionsPage() {
                     PROGRAMME QUOTIDIEN DÉSACTIVÉ
                   </p>
                   <h2 className="mt-2 text-lg font-bold uppercase tracking-tight text-ink">
-                    PRÉPAREZ VOS PARTIELS SUR LE LONG TERME
+                    Quiz quotidien désactivé
                   </h2>
-                  <p className="mt-2 text-sm leading-relaxed text-stone">
-                    Activez les révisions journalières pour qu&apos;Ara génère
-                    chaque jour par IA une séance composée de QCU, QCM, QROC et
-                    Flashcards sur des cours tirés aléatoirement dans une UE
-                    aléatoire, et maintenez votre streak dans le classement de
-                    la promotion.
+                  <p className="mt-1 text-sm text-stone">
+                    Activez-le pour recevoir une séance quotidienne sur vos UE.
                   </p>
                   <button
                     type="button"
@@ -575,12 +570,10 @@ export default function RevisionsPage() {
               ) : !data.hasCourseContent ? (
                 <div className="border border-border bg-card p-8 text-center">
                   <p className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-                    AUCUN COURS PDF DISPONIBLE POUR GÉNÉRER DES QUESTIONS
+                    Aucun cours indexé pour le quiz
                   </p>
-                  <p className="mt-2 text-sm text-stone">
-                    Déposez au moins un document PDF dans une UE afin
-                    qu&apos;Ara puisse extraire les chapitres et créer vos
-                    quiz quotidiens.
+                  <p className="mt-1 text-sm text-stone">
+                    Importez au moins un document texte dans une UE.
                   </p>
                   <Link
                     href="/"
@@ -800,6 +793,45 @@ export default function RevisionsPage() {
                         <p className="mb-4 text-sm font-semibold leading-relaxed text-ink">
                           {q.prompt}
                         </p>
+
+                        {q.type !== "IMAGE_OCCLUSION" &&
+                          (q.imageUrl || q.imageDataUrl) && (
+                            <QuestionVisualFigure
+                              imageUrl={q.imageUrl}
+                              imageDataUrl={q.imageDataUrl}
+                              caption={q.imageCaption}
+                              spoilerMasks={q.spoilerMasks}
+                              revealSpoilers={isGraded}
+                            />
+                          )}
+
+                        {q.type === "IMAGE_OCCLUSION" && q.masks && (
+                          <InteractiveOcclusionPlayer
+                            questionId={`daily-${q.id}`}
+                            imageUrl={q.imageUrl}
+                            imageDataUrl={q.imageDataUrl}
+                            masks={q.masks}
+                            showWordBank={q.showWordBank !== false}
+                            value={
+                              answers[q.id] &&
+                              typeof answers[q.id] === "object" &&
+                              !Array.isArray(answers[q.id]) &&
+                              !("matchedTarget" in (answers[q.id] as object))
+                                ? (answers[q.id] as Record<string, string>)
+                                : {}
+                            }
+                            disabled={isGraded}
+                            showCorrection={isGraded}
+                            onChange={(nextMap) => {
+                              if (!isGraded) {
+                                setAnswers((prev) => ({
+                                  ...prev,
+                                  [q.id]: nextMap,
+                                }));
+                              }
+                            }}
+                          />
+                        )}
 
                         {/* QCU / QCM */}
                         {(q.type === "QCU" || q.type === "QCM") && q.options && (
@@ -1309,6 +1341,16 @@ export default function RevisionsPage() {
                       <p className="mb-2 font-mono text-[10px] uppercase tracking-wider text-stone">
                         {srsFlipped ? "VERSO · RÉPONSE" : "RECTO · QUESTION"}
                       </p>
+                      {currentSrsCard.imageUrl && (
+                        <div className="mb-3" onClick={(e) => e.stopPropagation()}>
+                          <QuestionVisualFigure
+                            imageUrl={currentSrsCard.imageUrl}
+                            spoilerMasks={currentSrsCard.spoilerMasks}
+                            revealSpoilers={srsFlipped}
+                            compact
+                          />
+                        </div>
+                      )}
                       <p className="text-sm font-bold leading-relaxed text-ink sm:text-base">
                         {srsFlipped
                           ? currentSrsCard.back
@@ -1505,6 +1547,50 @@ export default function RevisionsPage() {
                             <p className="mb-3 text-sm font-semibold text-ink">
                               {q.prompt}
                             </p>
+
+                            {q.type !== "IMAGE_OCCLUSION" &&
+                              (q.imageUrl || q.imageDataUrl) && (
+                                <QuestionVisualFigure
+                                  imageUrl={q.imageUrl}
+                                  imageDataUrl={q.imageDataUrl}
+                                  caption={q.imageCaption}
+                                  spoilerMasks={q.spoilerMasks}
+                                  revealSpoilers={catchupSubmitted}
+                                  compact
+                                />
+                              )}
+
+                            {q.type === "IMAGE_OCCLUSION" && q.masks && (
+                              <InteractiveOcclusionPlayer
+                                questionId={`cu-${item.id}`}
+                                imageUrl={q.imageUrl}
+                                imageDataUrl={q.imageDataUrl}
+                                masks={q.masks}
+                                showWordBank={q.showWordBank !== false}
+                                value={
+                                  catchupAnswers[item.id] &&
+                                  typeof catchupAnswers[item.id] === "object" &&
+                                  !Array.isArray(catchupAnswers[item.id]) &&
+                                  !(
+                                    "matchedTarget" in
+                                    (catchupAnswers[item.id] as object)
+                                  )
+                                    ? (catchupAnswers[item.id] as Record<
+                                        string,
+                                        string
+                                      >)
+                                    : {}
+                                }
+                                disabled={catchupSubmitted}
+                                showCorrection={catchupSubmitted}
+                                onChange={(nextMap) =>
+                                  setCatchupAnswers((p) => ({
+                                    ...p,
+                                    [item.id]: nextMap,
+                                  }))
+                                }
+                              />
+                            )}
 
                             {(q.type === "QCU" || q.type === "QCM") &&
                               q.options && (
@@ -1724,6 +1810,18 @@ export default function RevisionsPage() {
                         <p className="text-sm font-semibold text-ink">
                           {q.prompt}
                         </p>
+                        {(q.imageUrl || q.imageDataUrl) && (
+                          <div className="mt-2">
+                            <QuestionVisualFigure
+                              imageUrl={q.imageUrl}
+                              imageDataUrl={q.imageDataUrl}
+                              caption={q.imageCaption}
+                              spoilerMasks={q.spoilerMasks}
+                              revealSpoilers={revealed}
+                              compact
+                            />
+                          </div>
+                        )}
                         {q.sentenceWithBlank && (
                           <p className="mt-1.5 border border-border bg-paper px-3 py-2 text-xs text-ink">
                             {q.sentenceWithBlank}

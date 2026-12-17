@@ -13,10 +13,75 @@ export function normalizeTextForMatch(input: string): string {
     .replace(/\s+/g, " ");
 }
 
+const LEADING_ARTICLE_RE =
+  /^(?:l\s+|d\s+|de\s+la\s+|de\s+l\s+|du\s+|des\s+|le\s+|la\s+|les\s+|un\s+|une\s+)/;
+
+export function normalizeLegendForMatch(input: string): string {
+  let norm = normalizeTextForMatch(input).trim();
+  // Strip repeated leading French articles/determiners ("le bonnet" -> "bonnet")
+  for (let i = 0; i < 2; i += 1) {
+    const stripped = norm.replace(LEADING_ARTICLE_RE, "").trim();
+    if (!stripped || stripped === norm) break;
+    norm = stripped;
+  }
+  return norm;
+}
+
+export function isLegendMatch(givenRaw: string, expectedRaw: string): boolean {
+  const given = normalizeLegendForMatch(givenRaw);
+  const expected = normalizeLegendForMatch(expectedRaw);
+  if (!given || !expected) return false;
+  if (given === expected) return true;
+
+  // Accept any valid parenthetical or slash synonym, e.g. "Réticulum (bonnet)" or "Omasum / Feuillet"
+  const segments = expectedRaw
+    .split(/[()/]+/)
+    .map((s) => normalizeLegendForMatch(s))
+    .filter((s) => s.length >= 3);
+
+  return segments.some((seg) => seg === given);
+}
+
+export function gradeOcclusionMasks(
+  masks: Array<{ id: string; label: string }>,
+  ansMap: Record<string, string> | undefined
+): {
+  passed: boolean;
+  correctCount: number;
+  totalCount: number;
+  maskResults: Record<string, boolean>;
+} {
+  const maskResults: Record<string, boolean> = {};
+  let correctCount = 0;
+  for (const m of masks) {
+    const ok = Boolean(ansMap && isLegendMatch(ansMap[m.id] || "", m.label || ""));
+    maskResults[m.id] = ok;
+    if (ok) correctCount += 1;
+  }
+  return {
+    passed: masks.length > 0 && correctCount === masks.length,
+    correctCount,
+    totalCount: masks.length,
+    maskResults,
+  };
+}
+
 export function isRevisionQuestionCorrect(
   q: RevisionQuestion,
   ans: RevisionAnswerValue | undefined
 ): boolean {
+  if (q.type === "IMAGE_OCCLUSION") {
+    const masks = q.masks || [];
+    if (
+      !ans ||
+      typeof ans !== "object" ||
+      Array.isArray(ans) ||
+      "matchedTarget" in ans
+    ) {
+      return false;
+    }
+    return gradeOcclusionMasks(masks, ans as Record<string, string>).passed;
+  }
   if (q.type === "QCU" || q.type === "QCM") {
     const selected = Array.isArray(ans)
       ? [...ans].sort((a, b) => a - b)
@@ -62,7 +127,12 @@ export function isRevisionQuestionCorrect(
     return Boolean(expected && given === expected);
   }
   if (q.type === "IMAGE_POINT") {
-    if (ans && typeof ans === "object" && !Array.isArray(ans)) {
+    if (
+      ans &&
+      typeof ans === "object" &&
+      !Array.isArray(ans) &&
+      "xPercent" in ans
+    ) {
       if (ans.matchedTarget) return true;
       if (ans.selectedZoneId && q.correctZoneId) {
         return ans.selectedZoneId === q.correctZoneId;

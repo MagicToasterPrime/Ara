@@ -24,10 +24,22 @@ import {
   withOllamaLock,
 } from "@/lib/ollama";
 import {
-  extractPdfPages,
-  hasUsableExtractedText,
+  extractCourseImagesForDocuments,
+  saveClientRenderedPageImage,
+  type ExtractedCourseImage,
+} from "@/lib/course-images";
+import { extractDocumentContentFromDisk } from "@/lib/document-extractor";
+import { isTextExtractableFile } from "@/lib/file-types";
+import {
   hasUsableText,
 } from "@/lib/pdf";
+import type { SpoilerMaskRect } from "@/lib/quiz-types";
+import type { RawDetectedTextBox } from "@/lib/schema-occlusion";
+import {
+  generateVisualFlashcardsFromCourseImages,
+  generateVisualQuestionsFromCourseImages,
+  VISUAL_PRIORITY_PROMPT_RE,
+} from "@/lib/visual-quiz-generator";
 import {
   buildFactFlashcardsFromChunks,
   buildFactQuestionsFromChunks,
@@ -103,6 +115,8 @@ export interface FlashcardItem {
   fileName: string;
   pageNumber: number;
   ueId: string;
+  imageUrl?: string;
+  spoilerMasks?: SpoilerMaskRect[];
 }
 
 export interface FlashcardsPayload {
@@ -262,6 +276,7 @@ export async function gatherStudioSourceChunks(params: {
         id: true,
         title: true,
         fileName: true,
+        mimeType: true,
         localPath: true,
         chapter: {
           select: {
@@ -274,14 +289,20 @@ export async function gatherStudioSourceChunks(params: {
 
     const missingPdfDocIds: string[] = [];
     for (const doc of docs) {
+      if (!isTextExtractableFile(doc.fileName, doc.mimeType)) {
+        continue;
+      }
       let loadedFromPdf = false;
       if (doc.localPath) {
         try {
           const resolvedPath = resolveDocumentFilePath(doc.localPath);
-          const buffer = await fsp.readFile(resolvedPath);
-          const extracted = await extractPdfPages(buffer);
+          const extracted = await extractDocumentContentFromDisk(
+            resolvedPath,
+            doc.fileName,
+            doc.mimeType
+          );
           if (
-            !extracted.parseError &&
+            !extracted.fatalError &&
             extracted.hasExtractableText &&
             extracted.pages.length > 0
           ) {
@@ -304,7 +325,7 @@ export async function gatherStudioSourceChunks(params: {
           }
         } catch (err) {
           console.warn(
-            `[Studio] Lecture PDF directe impossible pour "${doc.fileName}" (${doc.id}), fallback DB chunks:`,
+            `[Studio] Lecture directe impossible pour "${doc.fileName}" (${doc.id}), fallback DB chunks:`,
             err instanceof Error ? err.message : err
           );
         }
@@ -1151,8 +1172,10 @@ function resolveSourceChunkByPage(
 
 export interface PageImageInput {
   pageNumber: number;
+  documentId?: string;
   documentTitle?: string;
   base64: string;
+  pdfTextBoxes?: RawDetectedTextBox[];
 }
 
 function formatChunksForPrompt(
@@ -1993,6 +2016,8 @@ export async function generateStudioArtifact(params: {
   title?: string;
   prompt?: string;
   isPublic?: boolean;
+  visualMode?: "AUTO" | "VISUAL_PRIORITY";
+  courseImages?: ExtractedCourseImage[];
   pageImagesBase64?: PageImageInput[];
   onProgress?: (percent: number, detailLabel: string) => void;
   shouldStop?: () => boolean;
@@ -2006,6 +2031,7 @@ export async function generateStudioArtifact(params: {
     kind,
     chunks,
     prompt,
+    visualMode,
     pageImagesBase64,
     onProgress,
     shouldStop,
@@ -2026,8 +2052,124 @@ export async function generateStudioArtifact(params: {
     chunks[0]?.ueTitle ||
     "Synthèse de cours";
 
-  // Hard safety guard: never call Ollama on empty/scanned PDFs with no usable text
-  if (!hasUsableChunksText(orderedChunks)) {
+  // Gather extracted course images for QUIZ / FLASHCARDS if not pre-supplied
+  let effectiveImages: ExtractedCourseImage[] = Array.isArray(params.courseImages)
+    ? [...params.courseImages]
+    : [];
+
+  if (
+    effectiveImages.length === 0 &&
+    (kind === "QUIZ" || kind === "FLASHCARDS") &&
+    orderedChunks.length > 0
+  ) {
+    const docIds = Array.from(
+      new Set(orderedChunks.map((c) => c.documentId).filter(Boolean))
+    ).slice(0, 12);
+    if (docIds.length > 0) {
+      const dbDocs = await prisma.document.findMany({
+        where: { id: { in: docIds } },
+        select: {
+          id: true,
+          title: true,
+          fileName: true,
+          mimeType: true,
+          localPath: true,
+          chapter: {
+            select: {
+              title: true,
+              ue: { select: { id: true, code: true, title: true } },
+            },
+          },
+        },
+      });
+      effectiveImages = await extractCourseImagesForDocuments(
+        dbDocs.map((d) => ({
+          id: d.id,
+          title: d.title,
+          fileName: d.fileName,
+          mimeType: d.mimeType,
+          localPath: d.localPath,
+          chapterTitle: d.chapter.title,
+          ueId: d.chapter.ue.id,
+          ueCode: d.chapter.ue.code,
+          ueTitle: d.chapter.ue.title,
+        }))
+      );
+    }
+  }
+
+  // Persist client-rendered PDF page captures into extracted image cache when needed
+  if (
+    Array.isArray(pageImagesBase64) &&
+    pageImagesBase64.length > 0 &&
+    (kind === "QUIZ" || kind === "FLASHCARDS")
+  ) {
+    const docLookup = new Map<string, SourceChunk>();
+    for (const c of orderedChunks) {
+      if (c.documentId && !docLookup.has(c.documentId)) {
+        docLookup.set(c.documentId, c);
+      }
+    }
+    for (const pImg of pageImagesBase64.slice(0, 8)) {
+      const targetDocId = pImg.documentId || orderedChunks[0]?.documentId;
+      if (!targetDocId) continue;
+      const docMeta = docLookup.get(targetDocId) || orderedChunks[0];
+      if (!docMeta) continue;
+      const pageChunkText = orderedChunks
+        .filter(
+          (c) =>
+            c.documentId === targetDocId && c.pageNumber === pImg.pageNumber
+        )
+        .map((c) => c.content)
+        .join("\n");
+
+      const existingIdx = effectiveImages.findIndex(
+        (ei) =>
+          ei.documentId === targetDocId && ei.pageNumber === pImg.pageNumber
+      );
+
+      if (existingIdx >= 0) {
+        if (
+          pImg.pdfTextBoxes &&
+          pImg.pdfTextBoxes.length >= 2 &&
+          !effectiveImages[existingIdx].overlayBoxes
+        ) {
+          effectiveImages[existingIdx] = {
+            ...effectiveImages[existingIdx],
+            overlayBoxes: pImg.pdfTextBoxes,
+          };
+        }
+        continue;
+      }
+
+      const saved = await saveClientRenderedPageImage(
+        {
+          id: docMeta.documentId,
+          title: pImg.documentTitle || docMeta.documentTitle,
+          fileName: docMeta.fileName,
+          localPath: "",
+          chapterTitle: docMeta.chapterTitle,
+          ueId: docMeta.ueId,
+          ueCode: docMeta.ueCode,
+          ueTitle: docMeta.ueTitle,
+        },
+        {
+          pageNumber: pImg.pageNumber,
+          base64: pImg.base64,
+          contextText: pageChunkText,
+          overlayBoxes: pImg.pdfTextBoxes,
+        }
+      );
+      if (saved) {
+        effectiveImages.push(saved);
+      }
+    }
+  }
+
+  const hasTextSources = hasUsableChunksText(orderedChunks);
+
+  // Hard safety guard: only abort when NEITHER text chunks NOR course images exist
+  if (!hasTextSources && effectiveImages.length === 0) {
     const uniqueDocIds = Array.from(
       new Set(orderedChunks.map((c) => c.documentId).filter(Boolean))
     );
@@ -2266,7 +2408,7 @@ ${contextText}`,
         });
 
     const targetCount = fullCourseMode
-      ? Math.min(72, Math.max(18, windows.length * 10))
+      ? Math.min(72, Math.max(18, windows.length * 10 + (effectiveImages.length > 0 ? 6 : 0)))
       : 10;
     const title =
       params.title?.trim() ||
@@ -2286,6 +2428,26 @@ RÈGLES PÉDAGOGIQUES ET JSON STRICTES (objet contenant le tableau "cards") :
     const cards: FlashcardItem[] = [];
     const seenFronts = new Set<string>();
     let anyAiUsed = false;
+
+    if (effectiveImages.length > 0 && !shouldStop?.()) {
+      onProgress?.(10, "Extraction de flashcards visuelles...");
+      const visualFc = await generateVisualFlashcardsFromCourseImages({
+        images: effectiveImages,
+        prompt,
+        shouldStop,
+      });
+      if (visualFc.usedAi) anyAiUsed = true;
+      for (const vc of visualFc.cards) {
+        if (cards.length >= targetCount) break;
+        const normKey = vc.imageUrl
+          ? `img:${vc.imageUrl}`
+          : vc.front.toLowerCase().slice(0, 80);
+        if (!seenFronts.has(normKey)) {
+          seenFronts.add(normKey);
+          cards.push(vc);
+        }
+      }
+    }
 
     const runFlashcardPass = async (
       win: ContextWindow,
@@ -2447,12 +2609,24 @@ ${win.text}`,
           maxWindows: 1,
         });
 
+    const visualPriority =
+      visualMode === "VISUAL_PRIORITY" ||
+      VISUAL_PRIORITY_PROMPT_RE.test(prompt || "");
+
     const targetCount = fullCourseMode
-      ? Math.min(45, Math.max(12, windows.length * 7))
+      ? Math.min(
+          45,
+          Math.max(
+            12,
+            windows.length * 7 + (effectiveImages.length > 0 ? 6 : 0)
+          )
+        )
       : 6;
     const title =
       params.title?.trim() ||
-      (fullCourseMode
+      (visualPriority && effectiveImages.length > 0
+        ? `Quiz visuel & schémas — ${chunks[0]?.documentTitle || defaultTopic}`
+        : fullCourseMode
         ? `Quiz complet (${targetCount} Q) — ${chunks[0]?.documentTitle || defaultTopic}`
         : `Quiz ciblé : ${defaultTopic}`);
 
@@ -2474,6 +2648,30 @@ Chaque élément de "questions" doit contenir :
     const questions: RevisionQuestion[] = [];
     const seenPrompts = new Set<string>();
     let anyAiUsed = false;
+
+    if (effectiveImages.length > 0 && !shouldStop?.()) {
+      const visualBudget = visualPriority
+        ? Math.min(targetCount, 24)
+        : Math.min(7, Math.ceil(targetCount * 0.45));
+      const visualRes = await generateVisualQuestionsFromCourseImages({
+        images: effectiveImages,
+        chunks: orderedChunks,
+        prompt,
+        visualPriority,
+        targetVisualQuestions: visualBudget,
+        shouldStop,
+        onProgress,
+      });
+      if (visualRes.usedAi) anyAiUsed = true;
+      for (const vq of visualRes.questions) {
+        if (questions.length >= targetCount) break;
+        const pk = `${vq.imageUrl || ""}:${vq.prompt.toLowerCase().slice(0, 60)}`;
+        if (!seenPrompts.has(pk)) {
+          seenPrompts.add(pk);
+          questions.push(vq);
+        }
+      }
+    }
 
     const runQuizPass = async (
       win: ContextWindow,
@@ -3060,13 +3258,24 @@ export function isStalePublicArtifact(
     if (kind === "QUIZ") {
       const qs = Array.isArray(parsed.questions) ? parsed.questions : [];
       if (qs.length === 0) return true;
+      const hasAiOrVisual = qs.some(
+        (q) =>
+          Boolean(q.generatedByAi) ||
+          q.type === "IMAGE_OCCLUSION" ||
+          Boolean(q.imageUrl || q.imageDataUrl)
+      );
+      if (!hasAiOrVisual) return true;
       return qs.some((q) => {
-        if (!q.generatedByAi) return true;
+        if (q.type === "IMAGE_OCCLUSION") {
+          return !(Array.isArray(q.masks) && q.masks.length >= 2);
+        }
+        const hasAttachedImage = Boolean(q.imageUrl || q.imageDataUrl);
         if (
           isLowQualityExcerptQuestion(
             q.prompt || "",
             q.options,
-            q.correctAnswer || q.flashcardBack
+            q.correctAnswer || q.flashcardBack,
+            hasAttachedImage
           ) ||
           hasGenericPlaceholderLeak(q.explanation) ||
           isMetaApologyOrHollowText(q.explanation) ||
@@ -3114,7 +3323,12 @@ export function isStalePublicArtifact(
       return cards.some(
         (c) =>
           /notion clé\s*\(|quel élément faut-il maîtriser/i.test(c.front || "") ||
-          isLowQualityExcerptQuestion(c.front || "", undefined, c.back || "") ||
+          isLowQualityExcerptQuestion(
+            c.front || "",
+            undefined,
+            c.back || "",
+            Boolean(c.imageUrl)
+          ) ||
           hasGenericPlaceholderLeak(c.back) ||
           CORRUPTED_PDF_CHAR_RE.test(c.tag || "")
       );
@@ -3282,6 +3496,7 @@ export interface BackgroundQueueSnapshot {
     totalDocuments: number;
     indexedDocuments: number;
     unindexedDocuments: number;
+    mediaDocuments?: number;
     errorDocuments: number;
     pendingIndexingChunks: number;
     totalExpectedAiArtifacts: number;
@@ -3376,6 +3591,7 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
         id: true,
         title: true,
         fileName: true,
+        mimeType: true,
         pageCount: true,
         isIndexed: true,
         chapter: {
@@ -3433,6 +3649,7 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
   const indexingQueue: IndexingQueueItem[] = [];
   const aiContentQueue: AiQueueItem[] = [];
   let indexedDocuments = 0;
+  let mediaDocuments = 0;
   let errorDocuments = 0;
   let pendingIndexingChunks = 0;
   let completedPublicAiArtifacts = 0;
@@ -3442,6 +3659,13 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
     const docStatus = docStatusMap.get(doc.id);
     if (docStatus?.processingStatus === "ERROR") {
       errorDocuments += 1;
+      continue;
+    }
+    if (
+      docStatus?.processingStatus === "MEDIA" ||
+      !isTextExtractableFile(doc.fileName, doc.mimeType)
+    ) {
+      mediaDocuments += 1;
       continue;
     }
 
@@ -3553,7 +3777,7 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
       )
     );
   } else {
-    const activeDocsCount = Math.max(0, docs.length - errorDocuments);
+    const activeDocsCount = Math.max(0, docs.length - errorDocuments - mediaDocuments);
     const totalTasksAll = activeDocsCount + totalExpectedAiArtifacts;
     const doneTasksAll = indexedDocuments + completedPublicAiArtifacts;
     overallProgressPercent =
@@ -3597,6 +3821,7 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
       totalDocuments: docs.length,
       indexedDocuments,
       unindexedDocuments: indexingQueue.length,
+      mediaDocuments,
       errorDocuments,
       pendingIndexingChunks,
       totalExpectedAiArtifacts,
@@ -3776,6 +4001,8 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
           select: {
             id: true,
             title: true,
+            fileName: true,
+            mimeType: true,
             localPath: true,
             _count: { select: { chunks: true } },
           },
@@ -3785,7 +4012,12 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
 
       for (const doc of unindexedDocs) {
         if (shouldAbort()) break;
-        if (statusMap.get(doc.id)?.processingStatus === "ERROR") {
+        const st = statusMap.get(doc.id)?.processingStatus;
+        if (st === "ERROR" || st === "MEDIA") {
+          continue;
+        }
+        if (!isTextExtractableFile(doc.fileName, doc.mimeType)) {
+          await setDocumentProcessingStatus(doc.id, "MEDIA", null);
           continue;
         }
 
@@ -3799,15 +4031,15 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
         try {
           if (doc._count.chunks === 0) {
             const resolvedPath = resolveDocumentFilePath(doc.localPath);
-            const buffer = await fsp.readFile(resolvedPath);
-            const extracted = await extractPdfPages(buffer);
+            const extracted = await extractDocumentContentFromDisk(
+              resolvedPath,
+              doc.fileName,
+              doc.mimeType
+            );
 
-            if (extracted.parseError || !extracted.hasExtractableText || !hasUsableExtractedText(extracted.pages)) {
-              const reason = extracted.parseError
-                ? `PDF corrompu ou illisible (${extracted.parseError})`
-                : "PDF scanné ou sans texte exploitable (OCR requis)";
+            if (extracted.fatalError) {
               console.error(
-                `[NightlyIndex] Document "${doc.title}" (${doc.id}) ignoré : ${reason}. Aucun appel Ollama effectué.`
+                `[NightlyIndex] Document "${doc.title}" (${doc.id}) ignoré : ${extracted.fatalError}.`
               );
               await prisma.document.update({
                 where: { id: doc.id },
@@ -3816,7 +4048,24 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
                   ...(extracted.pageCount > 0 ? { pageCount: extracted.pageCount } : {}),
                 },
               });
-              await setDocumentProcessingStatus(doc.id, "ERROR", reason);
+              await setDocumentProcessingStatus(doc.id, "ERROR", extracted.fatalError);
+              state.completedItemsInRun += 1;
+              continue;
+            }
+
+            if (!extracted.isTextExtractable || !extracted.hasExtractableText) {
+              await prisma.document.update({
+                where: { id: doc.id },
+                data: {
+                  isIndexed: false,
+                  ...(extracted.pageCount > 0 ? { pageCount: extracted.pageCount } : {}),
+                },
+              });
+              await setDocumentProcessingStatus(
+                doc.id,
+                "MEDIA",
+                extracted.isTextExtractable ? "Lecture seule (sans texte extractible)" : null
+              );
               state.completedItemsInRun += 1;
               continue;
             }
@@ -3886,7 +4135,8 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
 
       for (const doc of docs) {
         if (shouldAbort() || generatedCount >= maxItems) break;
-        if (statusMap.get(doc.id)?.processingStatus === "ERROR") {
+        const st = statusMap.get(doc.id)?.processingStatus;
+        if (st === "ERROR" || st === "MEDIA") {
           continue;
         }
 

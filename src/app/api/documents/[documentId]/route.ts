@@ -2,7 +2,11 @@ import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
-import { resolveDocumentFilePath } from "@/lib/storage";
+import { deleteExtractedCourseImages } from "@/lib/course-images";
+import {
+  invalidateStorageStatsCache,
+  resolveDocumentFilePath,
+} from "@/lib/storage";
 
 export async function GET(
   _req: Request,
@@ -169,6 +173,8 @@ export async function DELETE(
     } catch {
       // Ignore if file already missing
     }
+    await deleteExtractedCourseImages(doc.id).catch(() => null);
+    invalidateStorageStatsCache();
 
     return NextResponse.json({ deleted: true });
   } catch (error) {

@@ -1,31 +1,42 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
+import { extractDocumentContentFromDisk } from "@/lib/document-extractor";
 import {
   ensureDocumentStatusSchema,
   setDocumentProcessingStatus,
   type DocumentProcessingStatus,
 } from "@/lib/document-status";
-import { extractPdfPages } from "@/lib/pdf";
+import {
+  cleanTitleFromFileName,
+  inferMimeType,
+  isBlockedExecutable,
+} from "@/lib/file-types";
 import { storeDocumentChunksUnindexed } from "@/lib/ollama";
-import { ensureUploadDir, sanitizeFileName } from "@/lib/storage";
+import {
+  ensureUploadDir,
+  invalidateStorageStatsCache,
+  sanitizeFileName,
+} from "@/lib/storage";
 import { runNightlyOffPeakStudyGeneration } from "@/lib/studio";
 import { getSystemSettings } from "@/lib/system-settings";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
 
-const MAX_BULK_UPLOAD_BYTES = 300 * 1024 * 1024; // 300 Mo
+const MAX_FORM_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 Mo
+const MAX_SINGLE_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 Go
 
 interface PerFileUploadResult {
   index: number;
   fileName: string;
   fileSize: number;
   ok: boolean;
-  status: "queued" | "error";
+  status: "queued" | "ready" | "error";
   processingStatus?: DocumentProcessingStatus;
   error?: string;
   document?: Record<string, unknown>;
@@ -37,9 +48,199 @@ interface PerFileUploadResult {
   scheduledNightly?: boolean;
 }
 
-function hasPdfMagicHeader(buffer: Buffer): boolean {
-  const head = buffer.subarray(0, Math.min(1024, buffer.byteLength));
-  return head.includes(Buffer.from("%PDF-"));
+async function ingestStoredFile(params: {
+  index: number;
+  absolutePath: string;
+  rawFileName: string;
+  sanitizedFileName: string;
+  customTitle?: string;
+  clientMimeType?: string;
+  byteLength: number;
+  chapterId: string;
+  authorId: string;
+  category: "OFFICIAL_COURSE" | "STUDENT_NOTE";
+}): Promise<PerFileUploadResult> {
+  const {
+    index,
+    absolutePath,
+    rawFileName,
+    sanitizedFileName,
+    customTitle,
+    clientMimeType,
+    byteLength,
+    chapterId,
+    authorId,
+    category,
+  } = params;
+
+  if (byteLength <= 0) {
+    await fsp.unlink(absolutePath).catch(() => null);
+    return {
+      index,
+      fileName: rawFileName,
+      fileSize: 0,
+      ok: false,
+      status: "error",
+      error: "Fichier vide (0 octet).",
+    };
+  }
+
+  if (isBlockedExecutable(rawFileName)) {
+    await fsp.unlink(absolutePath).catch(() => null);
+    return {
+      index,
+      fileName: rawFileName,
+      fileSize: byteLength,
+      ok: false,
+      status: "error",
+      error: "Format exécutable refusé par sécurité.",
+    };
+  }
+
+  const resolvedMime = inferMimeType(sanitizedFileName, clientMimeType);
+  const extracted = await extractDocumentContentFromDisk(
+    absolutePath,
+    sanitizedFileName,
+    resolvedMime
+  );
+
+  if (extracted.fatalError) {
+    await fsp.unlink(absolutePath).catch(() => null);
+    return {
+      index,
+      fileName: rawFileName,
+      fileSize: byteLength,
+      ok: false,
+      status: "error",
+      error: extracted.fatalError,
+    };
+  }
+
+  const relativePath = path.relative(process.cwd(), absolutePath);
+  const docTitle =
+    (customTitle && customTitle.trim()) ||
+    cleanTitleFromFileName(rawFileName) ||
+    sanitizedFileName;
+
+  const doc = await prisma.document.create({
+    data: {
+      chapterId,
+      authorId,
+      title: docTitle,
+      fileName: sanitizedFileName,
+      localPath: relativePath,
+      mimeType: resolvedMime,
+      fileSize: byteLength,
+      category,
+      isPinned: false,
+      isIndexed: false,
+      pageCount: Math.max(1, extracted.pageCount),
+    },
+    include: {
+      author: {
+        select: { id: true, name: true, email: true, globalRole: true },
+      },
+    },
+  });
+
+  invalidateStorageStatsCache();
+
+  if (extracted.isTextExtractable && extracted.hasExtractableText) {
+    const stored = await storeDocumentChunksUnindexed(doc.id, extracted.pages);
+    if (stored.hasUsableText && stored.chunkCount > 0) {
+      return {
+        index,
+        fileName: rawFileName,
+        fileSize: byteLength,
+        ok: true,
+        status: "queued",
+        processingStatus: "PENDING",
+        document: {
+          ...doc,
+          processingStatus: "PENDING" as DocumentProcessingStatus,
+          processingError: null,
+          upvoteCount: 0,
+          hasUpvoted: false,
+        },
+        indexing: {
+          indexed: false,
+          chunkCount: stored.chunkCount,
+          scheduledNightly: true,
+        },
+        scheduledNightly: true,
+      };
+    }
+  }
+
+  // Non-text media (video, audio, image, legacy Office) or scanned PDF without OCR text:
+  // Stored cleanly with status MEDIA so it stays viewable online and never clogs the AI queue.
+  const mediaNote = extracted.isTextExtractable
+    ? "Lecture seule (sans texte extractible)"
+    : null;
+  await setDocumentProcessingStatus(doc.id, "MEDIA", mediaNote);
+
+  return {
+    index,
+    fileName: rawFileName,
+    fileSize: byteLength,
+    ok: true,
+    status: "ready",
+    processingStatus: "MEDIA",
+    document: {
+      ...doc,
+      processingStatus: "MEDIA" as DocumentProcessingStatus,
+      processingError: mediaNote,
+      upvoteCount: 0,
+      hasUpvoted: false,
+    },
+    indexing: {
+      indexed: false,
+      chunkCount: 0,
+      scheduledNightly: false,
+    },
+    scheduledNightly: false,
+  };
+}
+
+async function streamWebBodyToFile(
+  body: ReadableStream<Uint8Array>,
+  targetPath: string,
+  maxBytes: number
+): Promise<number> {
+  const reader = body.getReader();
+  const ws = fs.createWriteStream(targetPath);
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        throw new Error("LIMIT_EXCEEDED");
+      }
+
+      if (!ws.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          ws.once("drain", resolve);
+          ws.once("error", reject);
+        });
+      }
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      ws.end(() => resolve());
+      ws.once("error", reject);
+    });
+
+    return totalBytes;
+  } catch (err) {
+    ws.destroy();
+    await fsp.unlink(targetPath).catch(() => null);
+    throw err;
+  }
 }
 
 export async function GET() {
@@ -55,6 +256,7 @@ export async function GET() {
       id: true,
       title: true,
       fileName: true,
+      mimeType: true,
       category: true,
       isPinned: true,
       isIndexed: true,
@@ -87,12 +289,136 @@ export async function POST(req: Request) {
   try {
     await ensureDocumentStatusSchema();
 
+    // Mode 1: Direct binary stream upload (zero RAM buffering, supports up to 2 GB per file)
+    if (req.headers.get("x-upload-mode") === "stream") {
+      const chapterId = (req.headers.get("x-chapter-id") || "").trim();
+      const rawFileName = decodeURIComponent(
+        req.headers.get("x-file-name") || "fichier"
+      ).trim();
+      const customTitle = decodeURIComponent(
+        req.headers.get("x-file-title") || ""
+      ).trim();
+      const categoryRaw = (req.headers.get("x-category") || "STUDENT_NOTE").trim();
+      const clientMimeType = (req.headers.get("x-mime-type") || "").trim();
+      const skipWorker = req.headers.get("x-skip-worker") === "1";
+
+      if (!chapterId || !rawFileName || !req.body) {
+        return NextResponse.json(
+          { error: "Paramètres d'upload manquants." },
+          { status: 400 }
+        );
+      }
+
+      if (isBlockedExecutable(rawFileName)) {
+        return NextResponse.json(
+          { error: "Format exécutable refusé par sécurité." },
+          { status: 400 }
+        );
+      }
+
+      const category =
+        categoryRaw === "OFFICIAL_COURSE" ? "OFFICIAL_COURSE" : "STUDENT_NOTE";
+
+      const chapter = await prisma.chapter.findUnique({
+        where: { id: chapterId },
+        select: { id: true, ueId: true },
+      });
+
+      if (!chapter) {
+        return NextResponse.json(
+          { error: "Dossier introuvable." },
+          { status: 404 }
+        );
+      }
+
+      if (category === "OFFICIAL_COURSE") {
+        const allowed = await canManageUE(
+          user.id,
+          user.globalRole,
+          chapter.ueId
+        );
+        if (!allowed) {
+          return NextResponse.json(
+            {
+              error:
+                "Réservé aux responsables d'UE ou d'année pour les cours officiels.",
+            },
+            { status: 403 }
+          );
+        }
+      }
+
+      const uploadDir = await ensureUploadDir();
+      const sanitized = sanitizeFileName(rawFileName);
+      const absoluteTarget = path.join(
+        uploadDir,
+        `${crypto.randomUUID()}_${sanitized}`
+      );
+
+      let byteLength = 0;
+      try {
+        byteLength = await streamWebBodyToFile(
+          req.body,
+          absoluteTarget,
+          MAX_SINGLE_FILE_BYTES
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message === "LIMIT_EXCEEDED") {
+          return NextResponse.json(
+            { error: "Fichier trop volumineux (max 2 Go)." },
+            { status: 413 }
+          );
+        }
+        throw err;
+      }
+
+      const result = await ingestStoredFile({
+        index: 0,
+        absolutePath: absoluteTarget,
+        rawFileName,
+        sanitizedFileName: sanitized,
+        customTitle,
+        clientMimeType,
+        byteLength,
+        chapterId: chapter.id,
+        authorId: user.id,
+        category,
+      });
+
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || "Erreur lors de l'import." },
+          { status: 400 }
+        );
+      }
+
+      const settings = await getSystemSettings();
+      if (settings.continuousGeneration24h && !skipWorker && result.status === "queued") {
+        void runNightlyOffPeakStudyGeneration({ mode: "CONTINUOUS_24H" }).catch(
+          () => null
+        );
+      }
+
+      return NextResponse.json(
+        {
+          document: result.document,
+          indexing: result.indexing,
+          scheduledNightly:
+            Boolean(result.scheduledNightly) && !settings.continuousGeneration24h,
+          continuousGeneration24h: settings.continuousGeneration24h,
+          results: [result],
+          summary: { total: 1, succeeded: 1, failed: 0 },
+        },
+        { status: 201 }
+      );
+    }
+
+    // Mode 2: Standard FormData (backward compatible, supports all formats)
     const formData = await req.formData();
     const chapterId = String(formData.get("chapterId") || "").trim();
     const titleInput = String(formData.get("title") || "").trim();
     const categoryRaw = String(formData.get("category") || "STUDENT_NOTE").trim();
 
-    // Accept both bulk uploads (`files` / `files[]`) and legacy single/multi `file` fields
     const rawEntries = [
       ...formData.getAll("files"),
       ...formData.getAll("files[]"),
@@ -104,17 +430,17 @@ export async function POST(req: Request) {
 
     if (!chapterId || files.length === 0) {
       return NextResponse.json(
-        { error: "Chapitre et au moins un fichier PDF requis." },
+        { error: "Dossier et au moins un fichier requis." },
         { status: 400 }
       );
     }
 
     const totalBatchBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
-    if (totalBatchBytes > MAX_BULK_UPLOAD_BYTES) {
+    if (totalBatchBytes > MAX_FORM_UPLOAD_BYTES) {
       return NextResponse.json(
         {
           error:
-            "La taille totale du lot dépasse la limite maximale de 300 Mo. Scindez votre envoi en plusieurs lots.",
+            "Lot supérieur à 500 Mo. Utilisez le sélecteur de dossier / upload streamé.",
         },
         { status: 413 }
       );
@@ -156,198 +482,53 @@ export async function POST(req: Request) {
     const uploadDir = await ensureUploadDir();
     const results: PerFileUploadResult[] = [];
 
-    // Process each PDF strictly sequentially with full per-file error isolation
     for (let idx = 0; idx < files.length; idx += 1) {
       const file = files[idx];
-      const rawName = file.name || `document_${idx + 1}.pdf`;
-      const originalName = sanitizeFileName(rawName);
+      const rawName = file.name || `fichier_${idx + 1}`;
+      const sanitized = sanitizeFileName(rawName);
       let writtenAbsolutePath: string | null = null;
 
       try {
-        const isPdf =
-          file.type === "application/pdf" ||
-          originalName.toLowerCase().endsWith(".pdf");
-
-        if (!isPdf) {
+        if (isBlockedExecutable(rawName)) {
           results.push({
             index: idx,
             fileName: rawName,
             fileSize: file.size || 0,
             ok: false,
             status: "error",
-            error: "Format refusé : seuls les fichiers .pdf sont acceptés.",
+            error: "Format exécutable refusé par sécurité.",
           });
           continue;
         }
 
-        const arrayBuffer = await file.arrayBuffer();
-        const buffer = Buffer.from(arrayBuffer);
-
-        if (buffer.byteLength === 0) {
-          console.error(
-            `[Documents POST] Fichier vide rejeté : "${rawName}".`
-          );
-          results.push({
-            index: idx,
-            fileName: rawName,
-            fileSize: 0,
-            ok: false,
-            status: "error",
-            error: "Le fichier PDF est vide (0 octet).",
-          });
-          continue;
-        }
-
-        if (!hasPdfMagicHeader(buffer)) {
-          console.error(
-            `[Documents POST] En-tête PDF invalide (corrompu) pour "${rawName}".`
-          );
-          results.push({
-            index: idx,
-            fileName: rawName,
-            fileSize: buffer.byteLength,
-            ok: false,
-            status: "error",
-            error: "Fichier PDF corrompu ou invalide (signature %PDF absente).",
-          });
-          continue;
-        }
-
-        // Extract raw text BEFORE writing to DB so corrupted files never pollute the queue
-        const extracted = await extractPdfPages(buffer);
-        if (extracted.parseError) {
-          console.error(
-            `[Documents POST] Impossible de lire le PDF "${rawName}" : ${extracted.parseError}`
-          );
-          results.push({
-            index: idx,
-            fileName: rawName,
-            fileSize: buffer.byteLength,
-            ok: false,
-            status: "error",
-            error: "Fichier PDF corrompu ou chiffré (lecture impossible).",
-          });
-          continue;
-        }
-
-        const storedName = `${crypto.randomUUID()}_${originalName}`;
+        const storedName = `${crypto.randomUUID()}_${sanitized}`;
         const absoluteTarget = path.join(uploadDir, storedName);
-        await fsp.writeFile(absoluteTarget, buffer);
+        await streamWebBodyToFile(
+          file.stream() as unknown as ReadableStream<Uint8Array>,
+          absoluteTarget,
+          MAX_SINGLE_FILE_BYTES
+        );
         writtenAbsolutePath = absoluteTarget;
+        const stat = await fsp.stat(absoluteTarget);
 
-        const relativePath = path.relative(process.cwd(), absoluteTarget);
         const perFileTitle =
-          customTitlesRaw[idx] ||
-          (files.length === 1 ? titleInput : "") ||
-          originalName.replace(/\.pdf$/i, "").replace(/[_-]+/g, " ").trim();
+          customTitlesRaw[idx] || (files.length === 1 ? titleInput : "");
 
-        const doc = await prisma.document.create({
-          data: {
-            chapterId: chapter.id,
-            authorId: user.id,
-            title: perFileTitle || originalName,
-            fileName: originalName,
-            localPath: relativePath,
-            mimeType: "application/pdf",
-            fileSize: buffer.byteLength,
-            category,
-            isPinned: false,
-            isIndexed: false,
-            pageCount: Math.max(1, extracted.pageCount),
-          },
-          include: {
-            author: {
-              select: { id: true, name: true, email: true, globalRole: true },
-            },
-          },
-        });
-
-        // Scanned / image-only PDF with zero extractable text: mark in ERROR so nightly AI never runs on it
-        if (!extracted.hasExtractableText) {
-          const scanErrorMsg =
-            "PDF scanné ou sans texte exploitable (marqué en erreur, exclu du batch IA nocturne).";
-          console.error(
-            `[Documents POST] "${rawName}" (doc ${doc.id}) : ${scanErrorMsg}`
-          );
-          await setDocumentProcessingStatus(
-            doc.id,
-            "ERROR",
-            "PDF scanné ou sans texte exploitable (OCR requis)"
-          );
-
-          results.push({
-            index: idx,
-            fileName: rawName,
-            fileSize: buffer.byteLength,
-            ok: false,
-            status: "error",
-            processingStatus: "ERROR",
-            error: scanErrorMsg,
-            document: {
-              ...doc,
-              processingStatus: "ERROR",
-              processingError: "PDF scanné ou sans texte exploitable (OCR requis)",
-              upvoteCount: 0,
-              hasUpvoted: false,
-            },
-          });
-          continue;
-        }
-
-        // Valid text-bearing PDF: store raw chunks unindexed and queue for the nightly batch (ZERO Ollama calls here)
-        const stored = await storeDocumentChunksUnindexed(
-          doc.id,
-          extracted.pages
-        );
-
-        if (!stored.hasUsableText || stored.chunkCount === 0) {
-          const emptyChunkError =
-            "Aucun texte exploitable extrait de ce PDF (exclu du batch nocturne).";
-          console.error(
-            `[Documents POST] "${rawName}" (doc ${doc.id}) : ${emptyChunkError}`
-          );
-          results.push({
-            index: idx,
-            fileName: rawName,
-            fileSize: buffer.byteLength,
-            ok: false,
-            status: "error",
-            processingStatus: "ERROR",
-            error: emptyChunkError,
-          });
-          continue;
-        }
-
-        const docPayload = {
-          ...doc,
-          processingStatus: "PENDING" as DocumentProcessingStatus,
-          processingError: null,
-          upvoteCount: 0,
-          hasUpvoted: false,
-        };
-
-        const indexingResult = {
-          indexed: false,
-          chunkCount: stored.chunkCount,
-          scheduledNightly: true,
-        };
-
-        results.push({
+        const resItem = await ingestStoredFile({
           index: idx,
-          fileName: rawName,
-          fileSize: buffer.byteLength,
-          ok: true,
-          status: "queued",
-          processingStatus: "PENDING",
-          document: docPayload,
-          indexing: indexingResult,
-          scheduledNightly: true,
+          absolutePath: absoluteTarget,
+          rawFileName: rawName,
+          sanitizedFileName: sanitized,
+          customTitle: perFileTitle,
+          clientMimeType: file.type,
+          byteLength: stat.size,
+          chapterId: chapter.id,
+          authorId: user.id,
+          category,
         });
+        results.push(resItem);
       } catch (fileErr) {
-        console.error(
-          `[Documents POST] Erreur isolée sur "${rawName}":`,
-          fileErr
-        );
+        console.error(`[Documents POST] Erreur sur "${rawName}":`, fileErr);
         if (writtenAbsolutePath) {
           await fsp.unlink(writtenAbsolutePath).catch(() => null);
         }
@@ -357,7 +538,7 @@ export async function POST(req: Request) {
           fileSize: file.size || 0,
           ok: false,
           status: "error",
-          error: "Erreur interne lors de l'enregistrement de ce fichier PDF.",
+          error: "Erreur lors de l'enregistrement du fichier.",
         });
       }
     }
@@ -376,7 +557,7 @@ export async function POST(req: Request) {
       const singleErr =
         failedResults.length === 1
           ? failedResults[0].error
-          : "Aucun fichier PDF valide n'a pu être mis en file d'attente.";
+          : "Aucun fichier valide n'a pu être importé.";
       return NextResponse.json(
         {
           error: singleErr,
@@ -389,7 +570,8 @@ export async function POST(req: Request) {
     }
 
     const settings = await getSystemSettings();
-    if (settings.continuousGeneration24h) {
+    const anyQueued = succeededResults.some((r) => r.status === "queued");
+    if (settings.continuousGeneration24h && anyQueued) {
       void runNightlyOffPeakStudyGeneration({ mode: "CONTINUOUS_24H" }).catch(
         (err) => {
           console.warn("[Documents POST] 24/24 auto-trigger warning:", err);
@@ -401,12 +583,12 @@ export async function POST(req: Request) {
 
     return NextResponse.json(
       {
-        // Backward-compatible single-upload fields
         document: firstSucceeded.document,
         indexing: firstSucceeded.indexing,
-        scheduledNightly: !settings.continuousGeneration24h,
+        scheduledNightly:
+          Boolean(firstSucceeded.scheduledNightly) &&
+          !settings.continuousGeneration24h,
         continuousGeneration24h: settings.continuousGeneration24h,
-        // Bulk-upload fields
         documents: succeededResults
           .map((r) => r.document)
           .filter(Boolean),
@@ -418,7 +600,7 @@ export async function POST(req: Request) {
   } catch (error) {
     console.error("[Documents POST] Error:", error);
     return NextResponse.json(
-      { error: "Erreur lors de l'envoi des documents." },
+      { error: "Erreur lors de l'envoi des fichiers." },
       { status: 500 }
     );
   }

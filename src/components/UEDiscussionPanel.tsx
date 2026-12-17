@@ -232,7 +232,7 @@ export function UEDiscussionPanel({
                         <FileText className="h-4 w-4 text-badge-text" />
                         <div>
                           <p className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                            DOCUMENT PDF · {ueCode}
+                            Document · {ueCode}
                           </p>
                           <p className="text-sm font-semibold text-ink">
                             {attachment.title}
@@ -240,7 +240,7 @@ export function UEDiscussionPanel({
                         </div>
                       </div>
                       <span className="font-mono text-[10px] uppercase tracking-wider text-badge-text">
-                        LIRE LE PDF ↗
+                        Ouvrir ↗
                       </span>
                     </button>
                   ) : (
@@ -294,11 +294,11 @@ export function UEDiscussionPanel({
           <div className="grid max-h-44 grid-cols-1 gap-3 overflow-y-auto md:grid-cols-2">
             <div className="space-y-1">
               <p className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                DOCUMENTS PDF ({documents.length})
+                Documents ({documents.length})
               </p>
               {documents.length === 0 ? (
                 <p className="font-mono text-[10px] text-stone">
-                  Aucun PDF dans cette UE.
+                  Aucun document dans cette UE.
                 </p>
               ) : (
                 documents.map((doc) => (

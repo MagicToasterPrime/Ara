@@ -14,8 +14,24 @@ export async function ensureUploadDir(): Promise<string> {
 }
 
 export function sanitizeFileName(name: string): string {
-  const base = path.basename(name).replace(/[^a-zA-Z0-9._-]/g, "_");
-  return base || "document.pdf";
+  const base = path.basename(name);
+  const ext = path.extname(base);
+  const stem = ext ? base.slice(0, -ext.length) : base;
+
+  const cleanStem = stem
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "");
+
+  const cleanExt = ext
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9.]/g, "")
+    .toLowerCase();
+
+  return `${cleanStem || "fichier"}${cleanExt}`;
 }
 
 export function resolveDocumentFilePath(localPath: string): string {
@@ -30,14 +46,36 @@ export function resolveDocumentFilePath(localPath: string): string {
   return resolved;
 }
 
+const STORAGE_CACHE_TTL_MS = 15_000;
+const globalForStorageCache = globalThis as typeof globalThis & {
+  __araStorageStatsCache?: {
+    value: { uploadDir: string; fileCount: number; totalBytes: number };
+    expiresAt: number;
+  };
+};
+
+export function invalidateStorageStatsCache(): void {
+  globalForStorageCache.__araStorageStatsCache = undefined;
+}
+
 export async function getStorageStats(): Promise<{
   uploadDir: string;
   fileCount: number;
   totalBytes: number;
 }> {
+  const cached = globalForStorageCache.__araStorageStatsCache;
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.value;
+  }
+
   const uploadDir = getUploadDir();
   if (!fs.existsSync(uploadDir)) {
-    return { uploadDir, fileCount: 0, totalBytes: 0 };
+    const empty = { uploadDir, fileCount: 0, totalBytes: 0 };
+    globalForStorageCache.__araStorageStatsCache = {
+      value: empty,
+      expiresAt: Date.now() + STORAGE_CACHE_TTL_MS,
+    };
+    return empty;
   }
 
   let fileCount = 0;
@@ -58,5 +96,10 @@ export async function getStorageStats(): Promise<{
   }
 
   await walk(uploadDir);
-  return { uploadDir, fileCount, totalBytes };
+  const result = { uploadDir, fileCount, totalBytes };
+  globalForStorageCache.__araStorageStatsCache = {
+    value: result,
+    expiresAt: Date.now() + STORAGE_CACHE_TTL_MS,
+  };
+  return result;
 }

@@ -14,6 +14,10 @@ import {
   Timer,
   XCircle,
 } from "lucide-react";
+import {
+  InteractiveOcclusionPlayer,
+  QuestionVisualFigure,
+} from "@/components/InteractiveOcclusionPlayer";
 import type {
   ImagePointAnswer,
   RevisionAnswerValue,
@@ -221,13 +225,11 @@ export function MockExamPanel({
       >
         <div>
           <p className="font-mono text-[10px] font-semibold uppercase tracking-wider text-stone">
-            CONDITIONS D&apos;EXAMEN RÉELLES · CHRONOMÈTRE &amp; CORRECTION /20
+            Chrono · Correction /20
           </p>
           <h2 className="mt-1 flex items-center gap-2 text-base font-bold uppercase tracking-tight text-ink">
             <Timer className="h-4 w-4 text-carmine" />
-            <span>
-              PARTIEL BLANC · {ueCode} — {ueTitle}
-            </span>
+            <span>Examen blanc · {ueCode}</span>
           </h2>
         </div>
 
@@ -298,6 +300,37 @@ export function MockExamPanel({
               <p className="mb-4 text-sm font-semibold leading-relaxed text-ink">
                 {q.prompt}
               </p>
+
+              {q.type !== "IMAGE_OCCLUSION" &&
+                (q.imageUrl || q.imageDataUrl) && (
+                  <QuestionVisualFigure
+                    imageUrl={q.imageUrl}
+                    imageDataUrl={q.imageDataUrl}
+                    caption={q.imageCaption}
+                    spoilerMasks={q.spoilerMasks}
+                  />
+                )}
+
+              {q.type === "IMAGE_OCCLUSION" && q.masks && (
+                <InteractiveOcclusionPlayer
+                  questionId={`exam-${q.id}`}
+                  imageUrl={q.imageUrl}
+                  imageDataUrl={q.imageDataUrl}
+                  masks={q.masks}
+                  showWordBank={q.showWordBank !== false}
+                  value={
+                    answers[q.id] &&
+                    typeof answers[q.id] === "object" &&
+                    !Array.isArray(answers[q.id]) &&
+                    !("matchedTarget" in (answers[q.id] as object))
+                      ? (answers[q.id] as Record<string, string>)
+                      : {}
+                  }
+                  onChange={(nextMap) =>
+                    setAnswers((p) => ({ ...p, [q.id]: nextMap }))
+                  }
+                />
+              )}
 
               {(q.type === "QCU" || q.type === "QCM") && q.options && (
                 <div className="space-y-2">
@@ -611,6 +644,40 @@ export function MockExamPanel({
                   </div>
 
                   <p className="text-sm font-semibold text-ink">{q.prompt}</p>
+                  {q.type !== "IMAGE_OCCLUSION" &&
+                    (q.imageUrl || q.imageDataUrl) && (
+                      <div className="mt-2">
+                        <QuestionVisualFigure
+                          imageUrl={q.imageUrl}
+                          imageDataUrl={q.imageDataUrl}
+                          caption={q.imageCaption}
+                          spoilerMasks={q.spoilerMasks}
+                          revealSpoilers
+                          compact
+                        />
+                      </div>
+                    )}
+                  {q.type === "IMAGE_OCCLUSION" && q.masks && (
+                    <div className="mt-2">
+                      <InteractiveOcclusionPlayer
+                        questionId={`exam-rev-${q.id}`}
+                        imageUrl={q.imageUrl}
+                        imageDataUrl={q.imageDataUrl}
+                        masks={q.masks}
+                        value={
+                          result.answers[q.id] &&
+                          typeof result.answers[q.id] === "object" &&
+                          !Array.isArray(result.answers[q.id]) &&
+                          !("matchedTarget" in (result.answers[q.id] as object))
+                            ? (result.answers[q.id] as Record<string, string>)
+                            : {}
+                        }
+                        disabled
+                        showCorrection
+                        onChange={() => {}}
+                      />
+                    </div>
+                  )}
                   {q.options && q.correctIndices && (
                     <p className="mt-2 font-mono text-xs text-forest">
                       Réponse attendue :{" "}
@@ -648,8 +715,7 @@ export function MockExamPanel({
 
             {!hasDocuments ? (
               <p className="text-xs text-stone">
-                Déposez et indexez au moins un polycopié PDF dans cette UE pour
-                générer un partiel blanc.
+                Importez au moins un cours texte dans cette UE.
               </p>
             ) : (
               <>
@@ -700,7 +766,7 @@ export function MockExamPanel({
                   ) : (
                     <Play className="h-4 w-4" />
                   )}
-                  <span>LANCER UN PARTIEL BLANC ({durationMinutes} MIN)</span>
+                  <span>Lancer ({durationMinutes} min)</span>
                 </button>
               </>
             )}

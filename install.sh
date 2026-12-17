@@ -43,11 +43,11 @@ fi
 log_info "Installation & durcissement d'Ara dans : ${APP_DIR} (utilisateur service : ${APP_USER})"
 
 # ------------------------------------------------------------------------------
-# 0. Swap automatique (4 Go) si RAM < 12 Go et aucun swap actif
+# 0. Swap automatique (4 Go) si RAM <= 18 Go et aucun swap actif
 # ------------------------------------------------------------------------------
 TOTAL_RAM_MB="$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
 ACTIVE_SWAP="$(swapon --show --noheadings 2>/dev/null | wc -l || echo 0)"
-if [[ "${TOTAL_RAM_MB}" -lt 12288 ]] && [[ "${ACTIVE_SWAP}" -eq 0 ]] && [[ ! -f /swapfile ]]; then
+if [[ "${TOTAL_RAM_MB}" -lt 18432 ]] && [[ "${ACTIVE_SWAP}" -eq 0 ]] && [[ ! -f /swapfile ]]; then
   log_info "0/9 — Création d'un fichier d'échange (/swapfile, 4 Go) pour sécuriser le build et Ollama..."
   if fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none; then
     chmod 600 /swapfile
@@ -65,7 +65,10 @@ fi
 # ------------------------------------------------------------------------------
 # 1. Prérequis système (Node.js 20, Docker, UFW, Fail2ban, outils)
 # ------------------------------------------------------------------------------
-log_info "1/9 — Vérification des prérequis système (Node.js 20, Docker, UFW, Fail2ban)..."
+log_info "1/9 — Vérification des prérequis système (Node.js 20, Docker, UFW, Fail2ban, OCR)..."
+if command -v timedatectl &>/dev/null; then
+  timedatectl set-timezone Europe/Paris 2>/dev/null || true
+fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl git openssl ca-certificates gnupg lsb-release build-essential ufw fail2ban cron poppler-utils tesseract-ocr tesseract-ocr-fra tesseract-ocr-eng postgresql-client
@@ -130,6 +133,11 @@ fi
 if [[ ! -f "${APP_DIR}/.env" ]]; then
   PG_PASS="$(openssl rand -hex 32)"
   AUTH_SEC="$(openssl rand -hex 32)"
+  CPU_CORES="$(nproc 2>/dev/null || echo 4)"
+  if [[ "${CPU_CORES}" -lt 2 ]]; then CPU_CORES=2; fi
+  TARGET_OLLAMA_MODEL="${OLLAMA_MODEL:-gemma3:12b}"
+  TARGET_OLLAMA_EMBED="${OLLAMA_EMBED_MODEL:-nomic-embed-text}"
+  TARGET_OLLAMA_THREADS="${OLLAMA_NUM_THREAD:-${CPU_CORES}}"
   cat > "${APP_DIR}/.env" <<EOF
 DATABASE_URL="postgresql://ara:${PG_PASS}@127.0.0.1:5432/ara?schema=public&connection_limit=10"
 POSTGRES_USER="ara"
@@ -139,9 +147,9 @@ AUTH_SECRET="${AUTH_SEC}"
 AUTH_TRUST_HOST="true"
 NEXTAUTH_URL="${TARGET_NEXTAUTH_URL}"
 OLLAMA_HOST="http://127.0.0.1:11434"
-OLLAMA_MODEL="gemma3:12b"
-OLLAMA_EMBED_MODEL="nomic-embed-text"
-OLLAMA_NUM_THREAD="4"
+OLLAMA_MODEL="${TARGET_OLLAMA_MODEL}"
+OLLAMA_EMBED_MODEL="${TARGET_OLLAMA_EMBED}"
+OLLAMA_NUM_THREAD="${TARGET_OLLAMA_THREADS}"
 OLLAMA_NUM_CTX="6144"
 OLLAMA_KEEP_ALIVE="30m"
 OLLAMA_TIMEOUT_MS="1200000"

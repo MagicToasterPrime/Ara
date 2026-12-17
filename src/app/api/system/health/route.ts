@@ -10,6 +10,7 @@ import {
   ensureDocumentStatusSchema,
   getDocumentStatusMap,
 } from "@/lib/document-status";
+import { isTextExtractableFile } from "@/lib/file-types";
 import { checkOcrToolsAvailable } from "@/lib/ocr";
 import { checkOllamaHealth } from "@/lib/ollama";
 import { getStorageStats } from "@/lib/storage";
@@ -77,18 +78,27 @@ async function collectVpsMetrics() {
   };
 }
 
-export async function GET() {
+export async function GET(req: Request) {
   const user = await getCurrentUser();
   if (!user) {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
+  const isAdmin = user.globalRole === "YEAR_ADMIN";
+  const url = new URL(req.url);
+  if (url.searchParams.get("lite") === "1") {
+    const [ollama, settings] = await Promise.all([
+      checkOllamaHealth({ useCache: true }),
+      getSystemSettings(),
+    ]);
+    const publicSettings = isAdmin ? settings : { ...settings, inviteCode: "" };
+    return NextResponse.json({ ollama, settings: publicSettings });
+  }
+
   await ensureUserAccountSchema();
 
-  const isAdmin = user.globalRole === "YEAR_ADMIN";
-
   const [ollama, storage, settings, counts, metaMap] = await Promise.all([
-    checkOllamaHealth(),
+    checkOllamaHealth({ useCache: true }),
     getStorageStats(),
     getSystemSettings(),
     Promise.all([
@@ -168,6 +178,7 @@ export async function GET() {
           id: true,
           title: true,
           fileName: true,
+          mimeType: true,
           pageCount: true,
           isIndexed: true,
           chapter: {
@@ -220,26 +231,34 @@ export async function GET() {
       artsByDoc.set(art.documentId, entry);
     }
 
-    const documentQuality = allDocs.map((doc) => {
-      const arts = artsByDoc.get(doc.id);
-      const st = statusMap.get(doc.id);
-      return computeDocumentAiQuality({
-        documentId: doc.id,
-        title: doc.title,
-        fileName: doc.fileName,
-        pageCount: doc.pageCount,
-        ueId: doc.chapter.ue.id,
-        ueCode: doc.chapter.ue.code,
-        ueTitle: doc.chapter.ue.title,
-        chapterTitle: doc.chapter.title,
-        isIndexed: doc.isIndexed,
-        processingStatus:
-          st?.processingStatus || (doc.isIndexed ? "READY" : "PENDING"),
-        summaryArtifact: arts?.summary || null,
-        flashcardsArtifact: arts?.flashcards || null,
-        quizArtifact: arts?.quiz || null,
+    const documentQuality = allDocs
+      .filter((doc) => {
+        const st = statusMap.get(doc.id);
+        return (
+          st?.processingStatus !== "MEDIA" &&
+          isTextExtractableFile(doc.fileName, doc.mimeType)
+        );
+      })
+      .map((doc) => {
+        const arts = artsByDoc.get(doc.id);
+        const st = statusMap.get(doc.id);
+        return computeDocumentAiQuality({
+          documentId: doc.id,
+          title: doc.title,
+          fileName: doc.fileName,
+          pageCount: doc.pageCount,
+          ueId: doc.chapter.ue.id,
+          ueCode: doc.chapter.ue.code,
+          ueTitle: doc.chapter.ue.title,
+          chapterTitle: doc.chapter.title,
+          isIndexed: doc.isIndexed,
+          processingStatus:
+            st?.processingStatus || (doc.isIndexed ? "READY" : "PENDING"),
+          summaryArtifact: arts?.summary || null,
+          flashcardsArtifact: arts?.flashcards || null,
+          quizArtifact: arts?.quiz || null,
+        });
       });
-    });
 
     adminObservability = {
       vps,

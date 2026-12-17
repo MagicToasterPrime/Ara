@@ -1,13 +1,13 @@
-import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentUser } from "@/lib/auth";
+import { extractDocumentContentFromDisk } from "@/lib/document-extractor";
 import {
   ensureDocumentStatusSchema,
   setDocumentProcessingStatus,
 } from "@/lib/document-status";
+import { isTextExtractableFile } from "@/lib/file-types";
 import { checkOllamaHealth, indexDocumentPages } from "@/lib/ollama";
-import { extractPdfPages } from "@/lib/pdf";
 import { resolveDocumentFilePath } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +42,8 @@ export async function POST() {
     select: {
       id: true,
       title: true,
+      fileName: true,
+      mimeType: true,
       localPath: true,
     },
   });
@@ -52,16 +54,21 @@ export async function POST() {
   // Strictly sequential processing (concurrency = 1)
   for (const doc of documents) {
     try {
-      const resolvedPath = resolveDocumentFilePath(doc.localPath);
-      const buffer = await fsp.readFile(resolvedPath);
-      const extracted = await extractPdfPages(buffer);
+      if (!isTextExtractableFile(doc.fileName, doc.mimeType)) {
+        await setDocumentProcessingStatus(doc.id, "MEDIA", null);
+        continue;
+      }
 
-      if (extracted.parseError || !extracted.hasExtractableText) {
-        const reason = extracted.parseError
-          ? `PDF corrompu ou illisible (${extracted.parseError})`
-          : "PDF scanné ou sans texte exploitable (OCR requis)";
+      const resolvedPath = resolveDocumentFilePath(doc.localPath);
+      const extracted = await extractDocumentContentFromDisk(
+        resolvedPath,
+        doc.fileName,
+        doc.mimeType
+      );
+
+      if (extracted.fatalError) {
         console.error(
-          `[Reindex] Document "${doc.title}" (${doc.id}) ignoré : ${reason}. Aucun appel Ollama effectué.`
+          `[Reindex] Document "${doc.title}" (${doc.id}) ignoré : ${extracted.fatalError}.`
         );
         await prisma.document.update({
           where: { id: doc.id },
@@ -70,8 +77,24 @@ export async function POST() {
             ...(extracted.pageCount > 0 ? { pageCount: extracted.pageCount } : {}),
           },
         });
-        await setDocumentProcessingStatus(doc.id, "ERROR", reason);
+        await setDocumentProcessingStatus(doc.id, "ERROR", extracted.fatalError);
         failedCount += 1;
+        continue;
+      }
+
+      if (!extracted.hasExtractableText) {
+        await prisma.document.update({
+          where: { id: doc.id },
+          data: {
+            isIndexed: false,
+            ...(extracted.pageCount > 0 ? { pageCount: extracted.pageCount } : {}),
+          },
+        });
+        await setDocumentProcessingStatus(
+          doc.id,
+          "MEDIA",
+          "Lecture seule (sans texte extractible)"
+        );
         continue;
       }
 

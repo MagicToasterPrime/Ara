@@ -38,34 +38,30 @@ const STEPS: OnboardingStep[] = [
   {
     code: "01",
     accent: "#3D6B99",
-    kicker: "NOTEBOOKLM CUSTOM · ONIRIS VÉTÉRINAIRE",
-    title: "Bienvenue sur ARA, votre espace d'étude Oniris",
-    subtitle:
-      "Conçu sur-mesure pour les promotions vétérinaires (PACENV, VET2 à VET6), ARA centralise vos cours et génère vos révisions à la source.",
+    kicker: "ARA · ONIRIS",
+    title: "Votre espace de révision",
+    subtitle: "Cours multi-formats, fiches IA, quiz et tableaux au même endroit.",
   },
   {
     code: "02",
     accent: "#1F7A8C",
-    kicker: "SOUVERAINETÉ · CIRCUIT FERMÉ",
-    title: "Aucune donnée ne sort de ce serveur",
-    subtitle:
-      "Contrairement aux services cloud grand public, toute l'intelligence artificielle et la recherche tournent localement sur l'infrastructure ARA.",
+    kicker: "CONFIDENTIALITÉ",
+    title: "100 % local",
+    subtitle: "Aucune donnée transmise vers l'extérieur. Tout reste sur ce serveur.",
   },
   {
     code: "03",
     accent: "#3B7A57",
-    kicker: "SOBRIÉTÉ NUMÉRIQUE · 00H00–07H00",
-    title: "Hébergement écologique & mutualisation promo",
-    subtitle:
-      "Le serveur est hébergé de manière écologique et conçu pour éviter tout calcul redondant grâce au partage communautaire et au traitement nocturne.",
+    kicker: "SOBRIÉTÉ · 00H–07H",
+    title: "Mutualisation promo",
+    subtitle: "Les contenus générés servent à toute la promo, avec calcul lissé la nuit.",
   },
   {
     code: "04",
     accent: "#D99B26",
-    kicker: "PRISE EN MAIN · 3 RÉFLEXES",
-    title: "Prêt à maîtriser vos UE",
-    subtitle:
-      "En quelques clics : retrouvez vos PDF classés par chapitres, révisez avec le Studio IA et testez-vous chaque jour.",
+    kicker: "DÉMARRAGE",
+    title: "3 réflexes",
+    subtitle: "Ouvrez une UE, révisez avec le Studio, testez-vous chaque jour.",
   },
 ];
 
@@ -207,50 +203,42 @@ export function OnboardingModal({
           {stepIndex === 0 && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="border border-border bg-paper p-3.5">
-                <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
+                <div className="mb-1 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
                   <BookOpen className="h-3.5 w-3.5 text-slate" />
-                  <span>ARBORESCENCE PAR UE</span>
+                  <span>UE &amp; Multi-formats</span>
                 </div>
-                <p className="text-xs leading-relaxed text-stone">
-                  Vos cours sont organisés comme à l&apos;école :{" "}
-                  <span className="font-mono text-ink">
-                    UE ▸ Thèmes ▸ Chapitres ▸ Fichiers PDF
-                  </span>
-                  , filtrés par année d&apos;étude et calendrier d&apos;examens.
+                <p className="text-xs text-stone">
+                  PDF, vidéos, PPTX, Word, tableurs et images classés par dossiers.
                 </p>
               </div>
 
               <div className="border border-border bg-paper p-3.5">
-                <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
+                <div className="mb-1 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
                   <Sparkles className="h-3.5 w-3.5 text-amber" />
-                  <span>STUDIO IA (95% PUBLIC / 5% PRIVÉ)</span>
+                  <span>Studio IA</span>
                 </div>
-                <p className="text-xs leading-relaxed text-stone">
-                  Générez des <strong>Quiz complets (30 questions QCU/QCM/QROC)</strong>,{" "}
-                  <strong>60 Flashcards</strong> et des <strong>Fiches en 4 sections</strong>{" "}
-                  couvrant 95% d&apos;un cours, ou des sessions privées ciblées sur vos lacunes.
+                <p className="text-xs text-stone">
+                  Fiches, flashcards SRS, schémas SVG et quiz complets générés sur vos cours.
                 </p>
               </div>
 
               <div className="border border-border bg-paper p-3.5">
-                <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
+                <div className="mb-1 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
                   <Search className="h-3.5 w-3.5 text-forest" />
-                  <span>ASSISTANT SPIX SOURCÉ</span>
+                  <span>Spix sourcé</span>
                 </div>
-                <p className="text-xs leading-relaxed text-stone">
-                  Interrogez n&apos;importe quel polycopié : Spix répond uniquement à partir de
-                  vos documents Oniris avec citations exactes des pages.
+                <p className="text-xs text-stone">
+                  Questions-réponses basées uniquement sur vos documents avec citations.
                 </p>
               </div>
 
               <div className="border border-border bg-paper p-3.5">
-                <div className="mb-1.5 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
+                <div className="mb-1 flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider text-ink">
                   <CheckCircle2 className="h-3.5 w-3.5 text-carmine" />
-                  <span>QUIZ JOURNALIER &amp; TABLEAUX BLANCS</span>
+                  <span>Révisions &amp; Tableaux</span>
                 </div>
-                <p className="text-xs leading-relaxed text-stone">
-                  Entretenez votre streak avec un tirage quotidien aléatoire IA sur une UE et
-                  schématisez en direct avec votre promo sur les tableaux blancs collaboratifs.
+                <p className="text-xs text-stone">
+                  Quiz quotidien, rattrapage d&apos;erreurs et tableaux collaboratifs.
                 </p>
               </div>
             </div>
@@ -365,8 +353,7 @@ export function OnboardingModal({
                       1
                     </span>
                     <span>
-                      Ouvrez une <strong>UE</strong> dans l&apos;onglet <strong>MES UE</strong> pour
-                      parcourir les chapitres ou déposer un polycopié PDF.
+                      Importez un dossier d&apos;UE complet ou ouvrez une matière dans <strong>Mes UE</strong>.
                     </span>
                   </li>
                   <li className="flex items-start gap-2.5">
@@ -374,10 +361,7 @@ export function OnboardingModal({
                       2
                     </span>
                     <span>
-                      Dans l&apos;onglet <strong>Studio IA</strong>, consultez les ressources
-                      publiques déjà prêtes (95% du cours) ou lancez une génération{" "}
-                      <strong>Privée Custom</strong> avec votre contexte précis sur ce que vous
-                      voulez approfondir.
+                      Consultez vos vidéos, diapos et polycopiés en ligne puis révisez dans <strong>Studio IA</strong>.
                     </span>
                   </li>
                   <li className="flex items-start gap-2.5">
@@ -385,9 +369,7 @@ export function OnboardingModal({
                       3
                     </span>
                     <span>
-                      Appuyez sur <span className="border border-border bg-card px-1 font-mono text-[10px]">Ctrl+K</span>{" "}
-                      pour rechercher un mot-clé dans tous les PDF ou ouvrez l&apos;assistant{" "}
-                      <strong>Spix</strong> en bas à droite.
+                      <span className="border border-border bg-card px-1 font-mono text-[10px]">Ctrl+K</span> pour chercher partout ou ouvrez <strong>Spix</strong> en bas à droite.
                     </span>
                   </li>
                 </ol>

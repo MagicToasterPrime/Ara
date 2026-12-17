@@ -40,8 +40,22 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (status !== "authenticated") return;
+    const globalCache = globalThis as typeof globalThis & {
+      __araHealthLiteCache?: { settings: SystemSettings; expiresAt: number };
+    };
+    if (
+      globalCache.__araHealthLiteCache &&
+      Date.now() < globalCache.__araHealthLiteCache.expiresAt
+    ) {
+      setSystemSettings(globalCache.__araHealthLiteCache.settings);
+      setUserAiAndSpixEnabled(
+        globalCache.__araHealthLiteCache.settings.userAiAndSpixEnabled
+      );
+      return;
+    }
+
     let active = true;
-    fetch("/api/system/health", { cache: "no-store" })
+    fetch("/api/system/health?lite=1", { cache: "no-store" })
       .then(async (res) => {
         if (!active) return;
         if (res.status === 401) {
@@ -53,6 +67,10 @@ export function AppShell({ children }: { children: ReactNode }) {
             settings?: SystemSettings;
           } | null;
           if (active && data?.settings) {
+            globalCache.__araHealthLiteCache = {
+              settings: data.settings,
+              expiresAt: Date.now() + 60_000,
+            };
             setSystemSettings(data.settings);
             setUserAiAndSpixEnabled(data.settings.userAiAndSpixEnabled);
           }
@@ -62,7 +80,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [status, pathname, setUserAiAndSpixEnabled]);
+  }, [status, setUserAiAndSpixEnabled]);
 
   useEffect(() => {
     function handleSettingsEvent(e: Event) {
@@ -140,19 +158,19 @@ export function AppShell({ children }: { children: ReactNode }) {
   const navItems = [
     {
       href: "/",
-      label: "MES UE",
+      label: "Mes UE",
       icon: BookOpen,
       match: (p: string) => p === "/" || p.startsWith("/ue/"),
     },
     {
       href: "/revisions",
-      label: "RÉVISIONS & STREAK",
+      label: "Révisions",
       icon: Flame,
       match: (p: string) => p.startsWith("/revisions"),
     },
     {
       href: "/whiteboard",
-      label: "MES TABLEAUX BLANCS",
+      label: "Tableaux",
       icon: PenTool,
       match: (p: string) => p.startsWith("/whiteboard"),
     },
@@ -160,7 +178,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       ? [
           {
             href: "/admin",
-            label: "GOUVERNANCE",
+            label: "Admin",
             icon: Settings,
             match: (p: string) => p.startsWith("/admin"),
           },
@@ -172,21 +190,18 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="flex min-h-screen flex-col bg-paper text-ink">
       {/* Top Bar */}
       <header className="border-b border-border bg-card">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-2.5 sm:px-6">
           {/* Left Identity */}
-          <Link href="/" className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center border border-ink bg-ink font-mono text-[11px] font-bold tracking-wider text-card">
+          <Link href="/" className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center border border-ink bg-ink font-mono text-[11px] font-bold tracking-wider text-card">
               ARA
             </div>
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
               <span className="text-sm font-bold tracking-tight text-ink">
                 ARA
               </span>
-              <span className="font-mono text-xs uppercase tracking-wider text-stone">
-                PROMO WORKSPACE
-              </span>
-              <span className="border border-border bg-paper px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-stone">
-                ONIRIS · 100% LOCAL &amp; ÉCO-HÉBERGÉ
+              <span className="hidden font-mono text-[10px] uppercase tracking-wider text-stone sm:inline">
+                Oniris
               </span>
             </div>
           </Link>
@@ -197,39 +212,29 @@ export function AppShell({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => setOnboardingOpen(true)}
               className="inline-flex items-center gap-1.5 border border-border bg-paper px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider text-stone transition-colors hover:border-ink hover:text-ink"
-              title="Découvrir ARA & nos engagements Oniris"
+              title="Guide rapide"
             >
               <Compass className="h-3.5 w-3.5 text-forest" />
-              <span className="hidden md:inline">GUIDE ONIRIS</span>
+              <span className="hidden md:inline">Guide</span>
             </button>
 
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
               className="inline-flex items-center gap-2 border border-border bg-paper px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider text-stone transition-colors hover:border-ink hover:text-ink"
-              title="Recherche globale (Ctrl+K)"
+              title="Recherche (Ctrl+K)"
             >
               <Search className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">RECHERCHER</span>
+              <span className="hidden sm:inline">Rechercher</span>
               <span className="border border-border bg-card px-1 text-[9px] text-ink">
-                CTRL+K
+                Ctrl+K
               </span>
             </button>
 
-            <span className="border border-border bg-paper px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider text-ink">
-              {isYearAdmin ? "[RESP. D'ANNÉE]" : "[ÉTUDIANT]"}
+            <span className="border border-border bg-paper px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-ink">
+              {isYearAdmin ? "Admin" : "Étudiant"}
               {user?.classLevel ? ` · ${user.classLevel}` : ""}
             </span>
-
-            {isYearAdmin && (
-              <Link
-                href="/admin"
-                title="Administration & Gouvernance"
-                className="inline-flex h-8 w-8 items-center justify-center border border-border bg-card text-ink transition-colors hover:bg-pinned"
-              >
-                <Settings className="h-4 w-4" />
-              </Link>
-            )}
 
             <div className="flex items-center gap-2 border border-border bg-paper px-2.5 py-1">
               <UserIcon className="h-3.5 w-3.5 text-stone" />
@@ -239,7 +244,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 onClick={() => signOut({ callbackUrl: "/login" })}
-                title="Se déconnecter"
+                title="Déconnexion"
                 className="ml-1 border-l border-border pl-2 text-stone transition-colors hover:text-carmine"
               >
                 <LogOut className="h-3.5 w-3.5" />
@@ -308,14 +313,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       </main>
 
       {/* Editorial Footer */}
-      <footer className="mt-12 border-t border-border bg-card">
-        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-3 font-mono text-[10px] uppercase tracking-wider text-stone sm:px-6">
-          <span>
-            ARA ARCHIVE ACADÉMIQUE · INDEXATION LOCALE DES RESSOURCES
-          </span>
-          <span className="flex items-center gap-2 text-ink">
-            <span className="inline-block h-2 w-2 bg-ink" />
-            BASE DE DONNÉES POSTGRESQL + PGVECTOR ACTIVE
+      <footer className="mt-10 border-t border-border bg-card">
+        <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-[10px] uppercase tracking-wider text-stone sm:px-6">
+          <span>ARA · Plateforme locale</span>
+          <span className="flex items-center gap-1.5 text-ink">
+            <span className="inline-block h-1.5 w-1.5 bg-ink" />
+            Serveur actif
           </span>
         </div>
       </footer>

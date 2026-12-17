@@ -20,13 +20,20 @@ import {
   X,
 } from "lucide-react";
 import {
+  InteractiveOcclusionPlayer,
+  QuestionVisualFigure,
+} from "@/components/InteractiveOcclusionPlayer";
+import {
   buildAnkiTsvExport,
   buildFlashcardKey,
   buildFlashcardsCsvExport,
   buildSummaryMarkdownExport,
 } from "@/lib/artifact-export";
 import { isRevisionQuestionCorrect } from "@/lib/question-grading";
-import type { RevisionQuestion } from "@/lib/revisions";
+import type {
+  RevisionAnswerValue,
+  RevisionQuestion,
+} from "@/lib/revisions";
 import type {
   FlashcardItem,
   StudioArtifactContent,
@@ -316,7 +323,7 @@ export function StudioArtifactViewer({
 
   // Quiz state
   const [quizAnswers, setQuizAnswers] = useState<
-    Record<string, number[] | string>
+    Record<string, RevisionAnswerValue>
   >({});
   const [quizSubmitted, setQuizSubmitted] = useState(false);
   const [missedRecordedCount, setMissedRecordedCount] = useState<number | null>(
@@ -1087,7 +1094,17 @@ export function StudioArtifactViewer({
                 </span>
               </div>
 
-              <div className="my-5 flex flex-1 items-center justify-center text-center">
+              <div className="my-5 flex flex-1 flex-col items-center justify-center text-center">
+                {currentCard.imageUrl && (
+                  <div className="mb-3 w-full" onClick={(e) => e.stopPropagation()}>
+                    <QuestionVisualFigure
+                      imageUrl={currentCard.imageUrl}
+                      spoilerMasks={currentCard.spoilerMasks}
+                      revealSpoilers={flipped}
+                      compact
+                    />
+                  </div>
+                )}
                 <p
                   className={`leading-relaxed text-ink ${
                     flipped
@@ -1195,9 +1212,12 @@ export function StudioArtifactViewer({
       : 0;
     const answeredCount = questions.filter((q) => {
       const a = quizAnswers[q.id];
-      return Array.isArray(a)
-        ? a.length > 0
-        : typeof a === "string" && a.trim().length > 0;
+      if (Array.isArray(a)) return a.length > 0;
+      if (typeof a === "string") return a.trim().length > 0;
+      if (a && typeof a === "object" && !("matchedTarget" in a)) {
+        return Object.values(a).some((v) => String(v).trim().length > 0);
+      }
+      return false;
     }).length;
 
     const handleSubmitStudioQuiz = () => {
@@ -1397,6 +1417,40 @@ export function StudioArtifactViewer({
                       className="w-full border border-border bg-card px-2.5 py-1 text-xs text-ink"
                     />
                   )}
+                  {eq.type === "IMAGE_OCCLUSION" && eq.masks && (
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {eq.masks.map((m, mIdx) => (
+                        <div key={m.id} className="flex items-center gap-1.5">
+                          <span className="font-mono text-[10px] font-bold text-ink">
+                            #{m.index}
+                          </span>
+                          <input
+                            type="text"
+                            value={m.label}
+                            onChange={(e) => {
+                              const nextMasks = eq.masks!.map((mk, mi) =>
+                                mi === mIdx
+                                  ? { ...mk, label: e.target.value }
+                                  : mk
+                              );
+                              const next = editingQuestionsDraft.map(
+                                (item, i) =>
+                                  i === qIdx
+                                    ? { ...item, masks: nextMasks }
+                                    : item
+                              );
+                              setEditDraft({
+                                kind: "QUIZ",
+                                sources: content.sources,
+                                questions: next,
+                              });
+                            }}
+                            className="flex-1 border border-border bg-card px-2 py-1 text-xs text-ink"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <textarea
                     rows={2}
                     value={eq.explanation}
@@ -1465,6 +1519,40 @@ export function StudioArtifactViewer({
                 <p className="mb-3 text-sm font-semibold leading-snug text-ink">
                   {q.prompt}
                 </p>
+
+                {q.type !== "IMAGE_OCCLUSION" &&
+                  (q.imageUrl || q.imageDataUrl) && (
+                    <QuestionVisualFigure
+                      imageUrl={q.imageUrl}
+                      imageDataUrl={q.imageDataUrl}
+                      caption={q.imageCaption}
+                      spoilerMasks={q.spoilerMasks}
+                      revealSpoilers={quizSubmitted}
+                    />
+                  )}
+
+                {q.type === "IMAGE_OCCLUSION" && q.masks && (
+                  <InteractiveOcclusionPlayer
+                    questionId={q.id}
+                    imageUrl={q.imageUrl}
+                    imageDataUrl={q.imageDataUrl}
+                    masks={q.masks}
+                    showWordBank={q.showWordBank !== false}
+                    value={
+                      quizAnswers[q.id] &&
+                      typeof quizAnswers[q.id] === "object" &&
+                      !Array.isArray(quizAnswers[q.id]) &&
+                      !("matchedTarget" in (quizAnswers[q.id] as object))
+                        ? (quizAnswers[q.id] as Record<string, string>)
+                        : {}
+                    }
+                    disabled={quizSubmitted}
+                    showCorrection={quizSubmitted}
+                    onChange={(nextMap) =>
+                      setQuizAnswers((p) => ({ ...p, [q.id]: nextMap }))
+                    }
+                  />
+                )}
 
                 {(q.type === "QCU" || q.type === "QCM") && q.options && (
                   <div className="space-y-2">

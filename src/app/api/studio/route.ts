@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
+import {
+  extractCourseImagesForDocuments,
+  saveClientRenderedPageImage,
+  type ExtractedCourseImage,
+} from "@/lib/course-images";
 import { setDocumentProcessingStatus } from "@/lib/document-status";
 import {
   ensureStudioSchema,
@@ -13,6 +18,7 @@ import {
   type PageImageInput,
   type StudioArtifactKind,
 } from "@/lib/studio";
+import { synthesizeImageFallbackChunks } from "@/lib/visual-quiz-generator";
 import { getSystemSettings } from "@/lib/system-settings";
 
 export async function GET(req: Request) {
@@ -86,6 +92,7 @@ interface StudioPostBody {
   pageNumber?: number;
   title?: string;
   prompt?: string;
+  visualMode?: "AUTO" | "VISUAL_PRIORITY";
   isPublic?: boolean;
   replaceArtifactId?: string;
   pageImagesBase64?: PageImageInput[];
@@ -184,38 +191,153 @@ async function executeStudioGeneration(params: {
     }
   }
 
-  onProgress?.(5, "Extraction et préparation des pages du cours...");
+  onProgress?.(5, "Extraction et préparation des pages et images du cours...");
 
-  const chunks = await gatherStudioSourceChunks({
-    ueId: effectiveUeId,
-    documentIds: effectiveDocIds,
-    pageNumber: body.pageNumber,
-    prompt: effectivePrompt,
-    fullDocument: true,
-  });
+  const [chunks, dbDocsForImages] = await Promise.all([
+    gatherStudioSourceChunks({
+      ueId: effectiveUeId,
+      documentIds: effectiveDocIds,
+      pageNumber: body.pageNumber,
+      prompt: effectivePrompt,
+      fullDocument: true,
+    }),
+    effectiveDocIds || effectiveUeId
+      ? prisma.document.findMany({
+          where:
+            effectiveDocIds && effectiveDocIds.length > 0
+              ? { id: { in: effectiveDocIds } }
+              : { chapter: { ueId: effectiveUeId } },
+          orderBy: { createdAt: "asc" },
+          take: 15,
+          select: {
+            id: true,
+            title: true,
+            fileName: true,
+            mimeType: true,
+            localPath: true,
+            chapter: {
+              select: {
+                title: true,
+                ue: { select: { id: true, code: true, title: true } },
+              },
+            },
+          },
+        })
+      : Promise.resolve([]),
+  ]);
 
-  if (chunks.length === 0 || !hasUsableChunksText(chunks)) {
+  const courseImages: ExtractedCourseImage[] =
+    dbDocsForImages.length > 0
+      ? await extractCourseImagesForDocuments(
+          dbDocsForImages.map((d) => ({
+            id: d.id,
+            title: d.title,
+            fileName: d.fileName,
+            mimeType: d.mimeType,
+            localPath: d.localPath,
+            chapterTitle: d.chapter.title,
+            ueId: d.chapter.ue.id,
+            ueCode: d.chapter.ue.code,
+            ueTitle: d.chapter.ue.title,
+          }))
+        )
+      : [];
+
+  if (
+    Array.isArray(body.pageImagesBase64) &&
+    body.pageImagesBase64.length > 0 &&
+    dbDocsForImages.length > 0
+  ) {
+    for (const pImg of body.pageImagesBase64.slice(0, 8)) {
+      const targetDoc =
+        dbDocsForImages.find((d) => d.id === pImg.documentId) ||
+        dbDocsForImages[0];
+      if (!targetDoc) continue;
+      const existingIdx = courseImages.findIndex(
+        (ci) =>
+          ci.documentId === targetDoc.id && ci.pageNumber === pImg.pageNumber
+      );
+      if (existingIdx >= 0) {
+        if (
+          pImg.pdfTextBoxes &&
+          pImg.pdfTextBoxes.length >= 2 &&
+          !courseImages[existingIdx].overlayBoxes
+        ) {
+          courseImages[existingIdx] = {
+            ...courseImages[existingIdx],
+            overlayBoxes: pImg.pdfTextBoxes,
+          };
+        }
+        continue;
+      }
+      const pageChunkText = chunks
+        .filter(
+          (c) =>
+            c.documentId === targetDoc.id && c.pageNumber === pImg.pageNumber
+        )
+        .map((c) => c.content)
+        .join("\n");
+      const saved = await saveClientRenderedPageImage(
+        {
+          id: targetDoc.id,
+          title: targetDoc.title,
+          fileName: targetDoc.fileName,
+          mimeType: targetDoc.mimeType,
+          localPath: targetDoc.localPath,
+          chapterTitle: targetDoc.chapter.title,
+          ueId: targetDoc.chapter.ue.id,
+          ueCode: targetDoc.chapter.ue.code,
+          ueTitle: targetDoc.chapter.ue.title,
+        },
+        {
+          pageNumber: pImg.pageNumber,
+          base64: pImg.base64,
+          contextText: pageChunkText,
+          overlayBoxes: pImg.pdfTextBoxes,
+        }
+      );
+      if (saved) courseImages.push(saved);
+    }
+  }
+
+  let effectiveChunks = chunks;
+  if (
+    (effectiveChunks.length === 0 || !hasUsableChunksText(effectiveChunks)) &&
+    courseImages.length > 0
+  ) {
+    onProgress?.(8, "Analyse visuelle et OCR des images du cours...");
+    const synthesized = await synthesizeImageFallbackChunks(courseImages);
+    if (synthesized.length > 0) {
+      effectiveChunks = synthesized;
+    }
+  }
+
+  if (
+    (effectiveChunks.length === 0 || !hasUsableChunksText(effectiveChunks)) &&
+    courseImages.length === 0
+  ) {
     if (effectiveDocIds && effectiveDocIds.length === 1) {
       console.error(
-        `[Studio POST] Document ${effectiveDocIds[0]} sans texte exploitable : marquage en ERROR.`
+        `[Studio POST] Document ${effectiveDocIds[0]} sans texte ni image exploitable : marquage en ERROR.`
       );
       await setDocumentProcessingStatus(
         effectiveDocIds[0],
         "ERROR",
-        "PDF scanné ou sans texte exploitable (OCR requis)"
+        "Document sans texte ni image exploitable"
       ).catch(() => null);
     }
     return {
       ok: false,
       status: 400,
       error:
-        "Aucun texte PDF exploitable pour cette sélection (PDF vide ou scanné sans couche texte).",
+        "Aucun texte ni image exploitable pour cette sélection (fichier vide ou protégé).",
     };
   }
 
-  if (!primaryDocId && chunks[0]?.documentId) {
-    primaryDocId = chunks[0].documentId;
-    if (!existingToReplace) {
+  if (!primaryDocId && (effectiveChunks[0]?.documentId || courseImages[0]?.documentId)) {
+    primaryDocId =
+      effectiveChunks[0]?.documentId || courseImages[0]?.documentId || null;
+    if (!existingToReplace && primaryDocId) {
       alreadyHasPublic = await hasExistingPublicArtifact(primaryDocId, kind);
     }
   }
@@ -231,9 +353,11 @@ async function executeStudioGeneration(params: {
 
   const generated = await generateStudioArtifact({
     kind,
-    chunks,
+    chunks: effectiveChunks,
     title: body.title,
     prompt: effectivePrompt,
+    visualMode: body.visualMode,
+    courseImages,
     isPublic: resolvedIsPublic,
     pageImagesBase64: body.pageImagesBase64,
     onProgress: (percent, detailLabel) => {
@@ -241,7 +365,8 @@ async function executeStudioGeneration(params: {
     },
   });
 
-  const resolvedUeId = effectiveUeId || chunks[0]?.ueId || null;
+  const resolvedUeId =
+    effectiveUeId || effectiveChunks[0]?.ueId || courseImages[0]?.ueId || null;
 
   let staleUpdateId: string | null = null;
   if (!existingToReplace && resolvedIsPublic && primaryDocId) {

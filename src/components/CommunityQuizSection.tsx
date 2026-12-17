@@ -22,6 +22,7 @@ import {
   type PdfPickerDoc,
 } from "@/components/ImageOcclusionEditor";
 import {
+  isCustomLegendCorrect,
   normalizeQuizText,
   type CustomQuestionType,
   type CustomQuizQuestion,
@@ -106,6 +107,9 @@ export function CommunityQuizSection({
   ]);
   const [savingQuiz, setSavingQuiz] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [autoSeedQuestionIds, setAutoSeedQuestionIds] = useState<
+    Record<string, boolean>
+  >({});
 
   // Player state
   const [activeQuiz, setActiveQuiz] = useState<LoadedQuizDetail | null>(null);
@@ -165,13 +169,15 @@ export function CommunityQuizSection({
 
   useEffect(() => {
     if (!initialCapture) return;
+    const newId = `cq-${Date.now()}`;
     setEditorOpen(true);
     setQuizTitle((prev) => prev || initialCapture.title);
+    setAutoSeedQuestionIds({ [newId]: true });
     setDraftQuestions([
       {
-        id: `cq-${Date.now()}`,
+        id: newId,
         type: "IMAGE_OCCLUSION",
-        prompt: "Légendez chaque zone masquée sur ce schéma capturé :",
+        prompt: "Légendez chaque zone masquée sur ce schéma :",
         imageDataUrl: initialCapture.imageDataUrl,
         masks: [],
         showWordBank: true,
@@ -234,7 +240,7 @@ export function CommunityQuizSection({
     for (let i = 0; i < draftQuestions.length; i += 1) {
       const q = draftQuestions[i];
       if (q.type === "IMAGE_OCCLUSION") {
-        if (!q.imageDataUrl) {
+        if (!q.imageDataUrl && !q.imageUrl) {
           setEditorError(
             `Question ${i + 1} (Image à légender) : sélectionnez ou capturez une image.`
           );
@@ -378,10 +384,7 @@ export function CommunityQuizSection({
           : {};
       let ok = 0;
       for (const m of masks) {
-        if (
-          normalizeQuizText(map[m.id] || "") ===
-          normalizeQuizText(m.label || "")
-        ) {
+        if (isCustomLegendCorrect(map[m.id] || "", m.label || "")) {
           ok += 1;
         }
       }
@@ -562,12 +565,20 @@ export function CommunityQuizSection({
                     <ImageOcclusionEditor
                       documents={allDocs}
                       imageDataUrl={q.imageDataUrl || ""}
+                      imageUrl={q.imageUrl}
                       masks={q.masks || []}
                       sourceDocId={q.sourceDocId}
                       sourcePageNumber={q.sourcePageNumber}
+                      autoDetectOnMount={Boolean(autoSeedQuestionIds[q.id])}
+                      onSuggestedPrompt={(suggested) => {
+                        if (!q.prompt || q.prompt.startsWith("Légendez chaque zone")) {
+                          updateDraftQuestion(q.id, { prompt: suggested });
+                        }
+                      }}
                       onChange={(next) =>
                         updateDraftQuestion(q.id, {
                           imageDataUrl: next.imageDataUrl,
+                          imageUrl: next.imageUrl,
                           masks: next.masks,
                           sourceDocId: next.sourceDocId,
                           sourcePageNumber: next.sourcePageNumber,
@@ -801,13 +812,13 @@ export function CommunityQuizSection({
                     {q.prompt}
                   </p>
 
-                  {q.type === "IMAGE_OCCLUSION" && q.imageDataUrl && (
+                  {q.type === "IMAGE_OCCLUSION" && (q.imageUrl || q.imageDataUrl) && (
                     <div className="space-y-4">
                       <div className="flex justify-center overflow-auto border border-border bg-[#ECEAE3] p-2">
                         <div className="relative inline-block max-w-full border border-ink bg-white">
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
-                            src={q.imageDataUrl}
+                            src={q.imageUrl || q.imageDataUrl}
                             alt="Schéma à légender"
                             className="block max-h-[540px] w-auto max-w-full"
                           />
@@ -818,8 +829,7 @@ export function CommunityQuizSection({
                             const typed = ansMap[m.id] || "";
                             const maskOk =
                               playerSubmitted &&
-                              normalizeQuizText(typed) ===
-                                normalizeQuizText(m.label);
+                              isCustomLegendCorrect(typed, m.label || "");
 
                             return (
                               <button
@@ -909,8 +919,7 @@ export function CommunityQuizSection({
                           const val = currentMap[m.id] || "";
                           const ok =
                             playerSubmitted &&
-                            normalizeQuizText(val) ===
-                              normalizeQuizText(m.label);
+                            isCustomLegendCorrect(val, m.label || "");
 
                           return (
                             <div

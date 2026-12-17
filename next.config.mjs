@@ -3,9 +3,15 @@ const nextConfig = {
   distDir: process.env.NODE_ENV === "production" ? ".next-prod" : ".next",
   poweredByHeader: false,
   experimental: {
-    serverComponentsExternalPackages: ["pdf-parse", "bcryptjs"],
+    serverComponentsExternalPackages: [
+      "pdf-parse",
+      "bcryptjs",
+      "mammoth",
+      "jszip",
+      "tesseract.js",
+    ],
     serverActions: {
-      bodySizeLimit: "300mb",
+      bodySizeLimit: "2gb",
     },
   },
   async headers() {
@@ -44,7 +50,7 @@ const nextConfig = {
   webpack: (config, { isServer }) => {
     if (isServer) {
       config.externals = config.externals || [];
-      config.externals.push("pdf-parse");
+      config.externals.push("pdf-parse", "tesseract.js");
     }
     config.resolve = config.resolve || {};
     config.resolve.alias = {

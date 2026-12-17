@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import {
@@ -9,6 +9,7 @@ import {
   BookOpen,
   Brain,
   Flame,
+  FolderUp,
   Layers,
   MessageSquare,
   MoreVertical,
@@ -18,6 +19,7 @@ import {
   Timer,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { BulkUeImportModal } from "@/components/BulkUeImportModal";
 import { useSpix } from "@/components/SpixContext";
 import {
   CLASS_LEVELS,
@@ -46,6 +48,7 @@ interface UEItem {
   officialCount: number;
   noteCount: number;
   pinnedNoteCount: number;
+  totalDocCount?: number;
   channels: Array<{ id: string; name: string; type: string }>;
   whiteboards: Array<{ id: string; title: string; updatedAt: string }>;
 }
@@ -68,6 +71,7 @@ export default function HomePage() {
   const [semesterFilter, setSemesterFilter] = useState("ALL");
   const [classFilter, setClassFilter] = useState<string>("MY");
   const [showAllArchives, setShowAllArchives] = useState(false);
+  const [bulkUeModalOpen, setBulkUeModalOpen] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [revisionSummary, setRevisionSummary] = useState<{
     revisionEnabled: boolean;
@@ -92,6 +96,14 @@ export default function HomePage() {
   useEffect(() => {
     setPageContext({ mode: "GLOBAL" });
   }, [setPageContext]);
+
+  const reloadUEs = useCallback(async () => {
+    const ueRes = await fetch("/api/ues", { cache: "no-store" });
+    if (ueRes.ok) {
+      const data = (await ueRes.json()) as { ues?: UEItem[] };
+      if (data.ues) setUes(data.ues);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -234,11 +246,10 @@ export default function HomePage() {
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-ink">
-            UNITÉS D&apos;ENSEIGNEMENT
+            Unités d&apos;enseignement
           </h1>
           <p className="font-mono text-[11px] uppercase tracking-wider text-stone">
-            [ {filteredUes.length} MATIÈRES AFFICHÉES · PROMO {userClassLevel} ·
-            CTRL+K RECHERCHE PDF ]
+            {filteredUes.length} UE · {userClassLevel}
           </p>
         </div>
 
@@ -250,7 +261,7 @@ export default function HomePage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Filtrer une UE..."
-              className="w-52 border border-border bg-card py-2 pl-9 pr-3 text-sm text-ink placeholder:text-stone focus:border-ink focus:outline-none"
+              className="w-48 border border-border bg-card py-2 pl-9 pr-3 text-sm text-ink placeholder:text-stone focus:border-ink focus:outline-none"
             />
           </div>
 
@@ -259,11 +270,11 @@ export default function HomePage() {
             onChange={(e) => setClassFilter(e.target.value)}
             className="border border-border bg-card px-3 py-2 font-mono text-xs uppercase tracking-wider text-ink focus:border-ink focus:outline-none"
           >
-            <option value="MY">MA CLASSE : {userClassLevel}</option>
-            <option value="ALL">TOUTES LES CLASSES</option>
+            <option value="MY">Classe : {userClassLevel}</option>
+            <option value="ALL">Toutes classes</option>
             {CLASS_LEVELS.map((lvl) => (
               <option key={lvl} value={lvl}>
-                CLASSE : {lvl}
+                {lvl}
               </option>
             ))}
           </select>
@@ -273,13 +284,22 @@ export default function HomePage() {
             onChange={(e) => setSemesterFilter(e.target.value)}
             className="border border-border bg-card px-3 py-2 font-mono text-xs uppercase tracking-wider text-ink focus:border-ink focus:outline-none"
           >
-            <option value="ALL">TRI : TOUS SEMESTRES</option>
+            <option value="ALL">Tous semestres</option>
             {semesters.map((sem) => (
               <option key={sem} value={sem}>
-                TRI : SEMESTRE {sem}
+                {sem}
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            onClick={() => setBulkUeModalOpen(true)}
+            className="inline-flex items-center gap-1.5 border border-ink bg-card px-3 py-2 font-mono text-xs uppercase tracking-wider text-ink transition-colors hover:bg-pinned"
+          >
+            <FolderUp className="h-3.5 w-3.5" />
+            <span>Importer une UE</span>
+          </button>
 
           {isYearAdmin && (
             <Link
@@ -287,7 +307,7 @@ export default function HomePage() {
               className="inline-flex items-center gap-1.5 border border-ink bg-ink px-3.5 py-2 font-mono text-xs uppercase tracking-wider text-card transition-colors hover:bg-ink/90"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>GÉRER LES UE</span>
+              <span>Admin UE</span>
             </Link>
           )}
         </div>
@@ -296,7 +316,7 @@ export default function HomePage() {
       {/* Daily Revision & Streak Strip */}
       {(revisionSummary || srsStats.dueTodayCount > 0 || srsStats.activeErrorCount > 0) && (
         <div
-          className="mb-6 flex flex-wrap items-center justify-between gap-3 border border-border bg-card px-4 py-3"
+          className="mb-6 flex flex-wrap items-center justify-between gap-3 border border-border bg-card px-4 py-2.5"
           style={{
             borderLeft: `3px solid ${
               revisionSummary?.revisionEnabled ? "#D99B26" : "#3D6B99"
@@ -313,16 +333,14 @@ export default function HomePage() {
                 />
                 <span className="font-mono text-xs font-bold uppercase tracking-wider text-ink">
                   {revisionSummary.revisionEnabled
-                    ? `STREAK : ${revisionSummary.currentStreak} JOURS`
-                    : "RÉVISIONS JOURNALIÈRES DÉSACTIVÉES"}
+                    ? `Streak : ${revisionSummary.currentStreak} j`
+                    : "Révisions en pause"}
                 </span>
-                <span className="font-mono text-[11px] uppercase tracking-wider text-stone">
-                  {revisionSummary.revisionEnabled
-                    ? revisionSummary.completedToday
-                      ? "· SÉANCE DU JOUR VALIDÉE ✓"
-                      : "· QUIZ IA QUOTIDIEN"
-                    : "· ACTIVEZ LE QUIZ IA QUOTIDIEN"}
-                </span>
+                {revisionSummary.revisionEnabled && revisionSummary.completedToday && (
+                  <span className="font-mono text-[11px] uppercase text-forest">
+                    · Fait ✓
+                  </span>
+                )}
               </>
             )}
 
@@ -332,7 +350,7 @@ export default function HomePage() {
                 className="inline-flex items-center gap-1 border border-badge-text/40 bg-badge-bg px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-badge-text hover:bg-badge-text hover:text-card"
               >
                 <Layers className="h-3 w-3" />
-                <span>{srsStats.dueTodayCount} CARTES SRS DUES</span>
+                <span>{srsStats.dueTodayCount} cartes dues</span>
               </Link>
             )}
 
@@ -342,7 +360,7 @@ export default function HomePage() {
                 className="inline-flex items-center gap-1 border border-carmine/40 bg-carmine/10 px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-carmine hover:bg-carmine hover:text-card"
               >
                 <Brain className="h-3 w-3" />
-                <span>{srsStats.activeErrorCount} ERREURS À RATTRAPER</span>
+                <span>{srsStats.activeErrorCount} erreurs</span>
               </Link>
             )}
           </div>
@@ -351,15 +369,7 @@ export default function HomePage() {
             href="/revisions"
             className="inline-flex items-center gap-1.5 border border-ink bg-ink px-3.5 py-1.5 font-mono text-[11px] uppercase tracking-wider text-card hover:bg-ink/90"
           >
-            <span>
-              {revisionSummary && dailyQuizGlobalEnabled
-                ? revisionSummary.revisionEnabled
-                  ? revisionSummary.completedToday
-                    ? "CLASSEMENT & CARNET D'ERREURS"
-                    : "LANCER LA SÉANCE DU JOUR"
-                  : "ACTIVER LES RÉVISIONS"
-                : "FLASHCARDS SRS & RATTRAPAGE"}
-            </span>
+            <span>Réviser</span>
             <ArrowUpRight className="h-3.5 w-3.5" />
           </Link>
         </div>
@@ -375,12 +385,9 @@ export default function HomePage() {
             <div className="flex items-center gap-2">
               <Timer className="h-4 w-4 text-carmine" />
               <span className="font-mono text-xs font-bold uppercase tracking-wider text-ink">
-                RADAR PARTIELS &amp; PRIORITÉS DE RÉVISION
+                Priorités examens
               </span>
             </div>
-            <span className="font-mono text-[10px] uppercase tracking-wider text-stone">
-              TRIÉ PAR ÉCHÉANCE · COEFF · ERREURS &amp; CARTES DUES
-            </span>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -473,23 +480,29 @@ export default function HomePage() {
             <BookOpen className="h-5 w-5 text-stone" />
           </div>
           <h2 className="text-base font-bold uppercase tracking-tight text-ink">
-            AUCUNE UNITÉ D&apos;ENSEIGNEMENT CONFIGURÉE
+            Aucune UE configurée
           </h2>
-          <p className="mx-auto mt-2 max-w-lg text-sm text-stone">
-            La base de données PostgreSQL est active mais aucune matière n&apos;a
-            encore été créée pour cette promotion.
-          </p>
           {isYearAdmin ? (
-            <Link
-              href="/admin"
-              className="mt-5 inline-flex items-center gap-2 border border-ink bg-ink px-5 py-2.5 font-mono text-xs uppercase tracking-wider text-card transition-colors hover:bg-ink/90"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>CRÉER LA PREMIÈRE UE</span>
-            </Link>
+            <div className="mt-5 flex flex-wrap justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkUeModalOpen(true)}
+                className="inline-flex items-center gap-2 border border-ink bg-ink px-5 py-2.5 font-mono text-xs uppercase tracking-wider text-card"
+              >
+                <FolderUp className="h-3.5 w-3.5" />
+                <span>Importer un dossier d&apos;UE</span>
+              </button>
+              <Link
+                href="/admin"
+                className="inline-flex items-center gap-2 border border-border bg-paper px-5 py-2.5 font-mono text-xs uppercase tracking-wider text-ink"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Créer une UE</span>
+              </Link>
+            </div>
           ) : (
-            <p className="mt-4 font-mono text-xs uppercase tracking-wider text-stone">
-              CONTACTEZ LE RESPONSABLE D&apos;ANNÉE POUR INITIALISER LES MATIÈRES.
+            <p className="mt-3 font-mono text-xs uppercase tracking-wider text-stone">
+              Aucune matière pour le moment.
             </p>
           )}
         </div>
@@ -539,7 +552,7 @@ export default function HomePage() {
                       {ue.code} · {ue.semester} · {ue.classLevel || "VET2"}
                     </span>
                     <span className="inline-flex items-center gap-1">
-                      {ue.officialCount} PDF · {ue.noteCount} NOTES
+                      {ue.totalDocCount ?? ue.officialCount + ue.noteCount} fichiers
                       <ArrowUpRight className="h-3 w-3" />
                     </span>
                   </div>
@@ -578,10 +591,11 @@ export default function HomePage() {
                   </div>
 
                   {/* Description */}
-                  <p className="mb-5 line-clamp-3 text-sm leading-relaxed text-stone">
-                    {ue.description ||
-                      "Espace de cours officiels, fiches étudiantes vérifiées et ressources collaboratives."}
-                  </p>
+                  {ue.description && (
+                    <p className="mb-4 line-clamp-2 text-sm leading-relaxed text-stone">
+                      {ue.description}
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -604,7 +618,7 @@ export default function HomePage() {
                       href={`/ue/${ue.id}`}
                       className="flex flex-1 items-center justify-center border border-border bg-paper px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-wider text-ink transition-colors hover:border-ink hover:bg-pinned"
                     >
-                      OUVRIR L&apos;UE
+                      OUVRIR
                     </Link>
 
                     <button
@@ -660,12 +674,11 @@ export default function HomePage() {
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                [ 02 / ARCHIVES &amp; AUTRES PROMOTIONS · HORS CLASSE{" "}
-                {userClassLevel} ]
+                Archives · Hors {userClassLevel}
               </p>
               <h2 className="mt-0.5 flex items-center gap-2 text-sm font-bold uppercase tracking-tight text-ink">
                 <Archive className="h-4 w-4 text-stone" />
-                <span>REGISTRES VALIDÉS &amp; DOSSIERS DE SYNTHÈSE</span>
+                <span>Autres promotions</span>
               </h2>
             </div>
 
@@ -699,19 +712,19 @@ export default function HomePage() {
                     {ue.title}
                   </h3>
                   <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-stone">
-                    {ue.description || "Dossier de cours et notes archivées."}
+                    {ue.description || ""}
                   </p>
                 </div>
 
                 <div className="mt-4 flex items-center justify-between border-t border-border pt-2.5 font-mono text-[10px] uppercase tracking-wider">
                   <span className="text-stone">
-                    {ue.officialCount} PDF · {ue.noteCount} NOTES
+                    {ue.totalDocCount ?? ue.officialCount + ue.noteCount} fichiers
                   </span>
                   <Link
                     href={`/ue/${ue.id}`}
                     className="inline-flex items-center gap-1 font-semibold text-ink hover:underline"
                   >
-                    <span>OUVRIR ARCHIVE</span>
+                    <span>Ouvrir</span>
                     <ArrowUpRight className="h-3 w-3" />
                   </Link>
                 </div>
@@ -720,6 +733,15 @@ export default function HomePage() {
           </div>
         </section>
       )}
+
+      <BulkUeImportModal
+        isOpen={bulkUeModalOpen}
+        isYearAdmin={isYearAdmin}
+        defaultClassLevel={userClassLevel}
+        existingUes={ues}
+        onClose={() => setBulkUeModalOpen(false)}
+        onCompleted={reloadUEs}
+      />
     </AppShell>
   );
 }

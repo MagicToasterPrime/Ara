@@ -10,7 +10,7 @@ export async function GET() {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
-  const [ues, metaMap] = await Promise.all([
+  const [ues, metaMap, chapterCounts, docAggRows] = await Promise.all([
     prisma.uE.findMany({
       orderBy: [{ order: "asc" }, { code: "asc" }],
       include: {
@@ -18,20 +18,6 @@ export async function GET() {
           include: {
             user: {
               select: { id: true, name: true, email: true },
-            },
-          },
-        },
-        chapters: {
-          orderBy: { order: "asc" },
-          include: {
-            documents: {
-              select: {
-                id: true,
-                category: true,
-                isPinned: true,
-                isIndexed: true,
-                createdAt: true,
-              },
             },
           },
         },
@@ -57,19 +43,59 @@ export async function GET() {
       },
     }),
     getAllUeMetaMap(),
+    prisma.chapter.groupBy({
+      by: ["ueId"],
+      _count: { _all: true },
+    }),
+    prisma.$queryRaw<
+      Array<{
+        ueId: string;
+        category: string;
+        isPinned: boolean;
+        cnt: number;
+      }>
+    >`
+      SELECT c."ueId" AS "ueId",
+             d."category"::text AS "category",
+             d."isPinned" AS "isPinned",
+             COUNT(*)::int AS "cnt"
+      FROM "Document" d
+      JOIN "Chapter" c ON c."id" = d."chapterId"
+      GROUP BY c."ueId", d."category", d."isPinned"
+    `,
   ]);
 
+  const chapterCountMap = new Map<string, number>();
+  for (const row of chapterCounts) {
+    chapterCountMap.set(row.ueId, row._count._all);
+  }
+
+  const docStatsMap = new Map<
+    string,
+    { officialCount: number; noteCount: number; pinnedNoteCount: number }
+  >();
+  for (const row of docAggRows) {
+    const entry = docStatsMap.get(row.ueId) || {
+      officialCount: 0,
+      noteCount: 0,
+      pinnedNoteCount: 0,
+    };
+    const count = Number(row.cnt || 0);
+    if (row.category === "OFFICIAL_COURSE") {
+      entry.officialCount += count;
+    } else if (row.category === "STUDENT_NOTE") {
+      entry.noteCount += count;
+      if (row.isPinned) entry.pinnedNoteCount += count;
+    }
+    docStatsMap.set(row.ueId, entry);
+  }
+
   const payload = ues.map((ue) => {
-    const allDocs = ue.chapters.flatMap((c) => c.documents);
-    const officialCount = allDocs.filter(
-      (d) => d.category === "OFFICIAL_COURSE"
-    ).length;
-    const noteCount = allDocs.filter(
-      (d) => d.category === "STUDENT_NOTE"
-    ).length;
-    const pinnedNoteCount = allDocs.filter(
-      (d) => d.category === "STUDENT_NOTE" && d.isPinned
-    ).length;
+    const stats = docStatsMap.get(ue.id) || {
+      officialCount: 0,
+      noteCount: 0,
+      pinnedNoteCount: 0,
+    };
     const meta = metaMap.get(ue.id);
 
     return {
@@ -86,10 +112,11 @@ export async function GET() {
       order: ue.order,
       updatedAt: ue.updatedAt,
       roles: ue.roles,
-      chapterCount: ue.chapters.length,
-      officialCount,
-      noteCount,
-      pinnedNoteCount,
+      chapterCount: chapterCountMap.get(ue.id) ?? 0,
+      officialCount: stats.officialCount,
+      noteCount: stats.noteCount,
+      pinnedNoteCount: stats.pinnedNoteCount,
+      totalDocCount: stats.officialCount + stats.noteCount,
       channels: ue.channels,
       whiteboards: ue.whiteboards,
     };
@@ -122,6 +149,7 @@ export async function POST(req: Request) {
       coeff?: number;
       accentColor?: string;
       order?: number;
+      skipDefaultChapter?: boolean;
     };
 
     const code = body.code?.trim().toUpperCase() || "";
@@ -165,13 +193,15 @@ export async function POST(req: Request) {
         },
       });
 
-      await tx.chapter.create({
-        data: {
-          ueId: created.id,
-          title: "Chapitre 1 — Introduction",
-          order: 1,
-        },
-      });
+      if (!body.skipDefaultChapter) {
+        await tx.chapter.create({
+          data: {
+            ueId: created.id,
+            title: "Chapitre 1 — Introduction",
+            order: 1,
+          },
+        });
+      }
 
       const existingChannel = await tx.channel.findUnique({
         where: { name: channelName },

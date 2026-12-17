@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
 import {
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   FileCode2,
   FileText,
   Globe,
+  Image as ImageIcon,
   Layers,
   ListChecks,
   Loader2,
@@ -18,7 +19,11 @@ import {
 } from "lucide-react";
 import { useSpix } from "@/components/SpixContext";
 import { StudioArtifactViewer } from "@/components/StudioArtifactViewer";
-import { renderPdfPageToDataUrl } from "@/lib/pdf-client";
+import { getFileKind, isTextExtractableFile } from "@/lib/file-types";
+import {
+  extractIllustratedPdfPagesForAi,
+  renderPdfPageToDataUrl,
+} from "@/lib/pdf-client";
 import { requestStudioArtifactStream } from "@/lib/studio-stream-client";
 import type {
   PageImageInput,
@@ -31,6 +36,7 @@ interface StudioDocOption {
   id: string;
   title: string;
   fileName: string;
+  mimeType?: string;
   pageCount: number;
   category: string;
 }
@@ -58,18 +64,19 @@ interface NotebookStudioPanelProps {
 }
 
 const KIND_LABELS: Record<StudioArtifactKind, string> = {
-  SVG_DIAGRAM: "SCHÉMA .SVG",
-  FLASHCARDS: "FLASHCARDS",
-  QUIZ: "QUIZ COMPRÉHENSION",
-  SUMMARY: "FICHE RÉVISION",
+  SVG_DIAGRAM: "Schéma SVG",
+  FLASHCARDS: "Flashcards",
+  QUIZ: "Quiz",
+  SUMMARY: "Fiche",
 };
 
 const CONTEXT_CHIPS = [
-  "Vérifier ma compréhension des mécanismes et liens cause-effet",
-  "Cas pratiques, mises en situation et raisonnement clinique",
-  "Pièges de partiel et confusions fréquentes entre notions",
-  "Comparer et différencier les concepts clés du cours",
-  "Valeurs clés, seuils et définitions essentielles",
+  "Mécanismes",
+  "Cas cliniques",
+  "Pièges partiel",
+  "Images & Races",
+  "Schémas à légender",
+  "Valeurs clés",
 ];
 
 export function NotebookStudioPanel({
@@ -82,8 +89,18 @@ export function NotebookStudioPanel({
   const { data: session } = useSession();
   const { userAiAndSpixEnabled: globalAiEnabled, setUserAiAndSpixEnabled } =
     useSpix();
+  const textDocs = useMemo(
+    () =>
+      documents.filter(
+        (d) =>
+          isTextExtractableFile(d.fileName, d.mimeType) ||
+          getFileKind(d.fileName, d.mimeType) === "IMAGE"
+      ),
+    [documents]
+  );
+
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>(() =>
-    documents.map((d) => d.id)
+    textDocs.map((d) => d.id)
   );
   const [prompt, setPrompt] = useState("");
   const [wantPublic, setWantPublic] = useState(true);
@@ -91,6 +108,9 @@ export function NotebookStudioPanel({
   const [canEditPublic, setCanEditPublic] = useState(false);
   const [generatingKind, setGeneratingKind] =
     useState<StudioArtifactKind | null>(null);
+  const [generatingActionKey, setGeneratingActionKey] = useState<string | null>(
+    null
+  );
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null);
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressLabel, setProgressLabel] = useState("");
@@ -109,14 +129,14 @@ export function NotebookStudioPanel({
   const [loadingList, setLoadingList] = useState(true);
 
   useEffect(() => {
-    if (focusDocumentId) {
+    if (focusDocumentId && textDocs.some((d) => d.id === focusDocumentId)) {
       setSelectedDocIds([focusDocumentId]);
       return;
     }
     setSelectedDocIds((prev) =>
-      prev.length > 0 ? prev : documents.map((d) => d.id)
+      prev.length > 0 ? prev : textDocs.map((d) => d.id)
     );
-  }, [documents, focusDocumentId]);
+  }, [textDocs, focusDocumentId]);
 
   const fetchArtifacts = useCallback(async () => {
     try {
@@ -190,11 +210,21 @@ export function NotebookStudioPanel({
 
   const canGenerateAi = userAiEnabled && globalAiEnabled;
 
-  async function handleGenerate(kind: StudioArtifactKind) {
+  async function handleGenerate(
+    kind: StudioArtifactKind,
+    visualMode: "AUTO" | "VISUAL_PRIORITY" = "AUTO"
+  ) {
     if (generatingKind || !canGenerateAi) return;
+    const actionKey =
+      kind === "QUIZ" && visualMode === "VISUAL_PRIORITY" ? "QUIZ_VISUAL" : kind;
     setGeneratingKind(kind);
+    setGeneratingActionKey(actionKey);
     setProgressPercent(2);
-    setProgressLabel("Initialisation de la génération locale...");
+    setProgressLabel(
+      visualMode === "VISUAL_PRIORITY"
+        ? "Extraction des images & schémas du cours..."
+        : "Initialisation de la génération locale..."
+    );
     setError(null);
     setAutoPublishNotice(null);
     setAiNotice(null);
@@ -203,13 +233,42 @@ export function NotebookStudioPanel({
       const pageImagesBase64: PageImageInput[] = [];
       if (kind === "SVG_DIAGRAM" && selectedDocIds.length > 0) {
         const firstDoc = documents.find((d) => d.id === selectedDocIds[0]);
-        if (firstDoc) {
+        if (firstDoc && getFileKind(firstDoc.fileName, firstDoc.mimeType) === "PDF") {
           const dataUrl = await renderPdfPageToDataUrl(firstDoc.id, 1, 900);
           if (dataUrl) {
             pageImagesBase64.push({
               pageNumber: 1,
+              documentId: firstDoc.id,
               documentTitle: firstDoc.title,
               base64: dataUrl,
+            });
+          }
+        }
+      } else if (
+        (kind === "QUIZ" || kind === "FLASHCARDS") &&
+        selectedDocIds.length > 0
+      ) {
+        const selectedPdfDocs = documents
+          .filter(
+            (d) =>
+              selectedDocIds.includes(d.id) &&
+              getFileKind(d.fileName, d.mimeType) === "PDF"
+          )
+          .slice(0, 2);
+        for (const pdfDoc of selectedPdfDocs) {
+          const perDocMax = visualMode === "VISUAL_PRIORITY" ? 4 : 2;
+          const captures = await extractIllustratedPdfPagesForAi(
+            pdfDoc.id,
+            pdfDoc.title,
+            perDocMax
+          );
+          for (const cap of captures) {
+            pageImagesBase64.push({
+              pageNumber: cap.pageNumber,
+              documentId: cap.documentId,
+              documentTitle: cap.documentTitle,
+              base64: cap.base64,
+              pdfTextBoxes: cap.pdfTextBoxes,
             });
           }
         }
@@ -222,6 +281,7 @@ export function NotebookStudioPanel({
             ueId,
             documentIds: selectedDocIds,
             prompt: prompt.trim() || undefined,
+            visualMode,
             isPublic: wantPublic,
             pageImagesBase64,
           },
@@ -253,6 +313,7 @@ export function NotebookStudioPanel({
       await fetchArtifacts();
     } finally {
       setGeneratingKind(null);
+      setGeneratingActionKey(null);
       setProgressPercent(0);
       setProgressLabel("");
     }
@@ -344,32 +405,32 @@ export function NotebookStudioPanel({
         <div className="border border-border bg-card">
           <div className="flex items-center justify-between border-b border-border bg-paper px-4 py-2.5">
             <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-              SOURCES DU STUDIO ({selectedDocIds.length}/{documents.length})
+              Sources ({selectedDocIds.length}/{textDocs.length})
             </span>
             <button
               type="button"
               onClick={() =>
                 setSelectedDocIds(
-                  selectedDocIds.length === documents.length
+                  selectedDocIds.length === textDocs.length
                     ? []
-                    : documents.map((d) => d.id)
+                    : textDocs.map((d) => d.id)
                 )
               }
               className="font-mono text-[10px] uppercase tracking-wider text-badge-text hover:underline"
             >
-              {selectedDocIds.length === documents.length
-                ? "TOUT DÉSÉLECTIONNER"
-                : "TOUT SÉLECTIONNER"}
+              {selectedDocIds.length === textDocs.length
+                ? "Aucune"
+                : "Toutes"}
             </button>
           </div>
 
-          {documents.length === 0 ? (
+          {textDocs.length === 0 ? (
             <div className="p-4 font-mono text-xs text-stone">
-              Déposez des PDF dans cette UE pour activer le Studio Notebook.
+              Aucun document texte (PDF, PPTX, DOCX, MD).
             </div>
           ) : (
             <div className="max-h-60 divide-y divide-border overflow-y-auto">
-              {documents.map((doc) => {
+              {textDocs.map((doc) => {
                 const checked = selectedDocIds.includes(doc.id);
                 const hasSummary = hasPublicKindForDoc(doc.id, "SUMMARY");
                 const hasCards = hasPublicKindForDoc(doc.id, "FLASHCARDS");
@@ -549,27 +610,18 @@ export function NotebookStudioPanel({
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-ink" />
               <span className="font-mono text-xs font-bold uppercase tracking-wider text-ink">
-                STUDIO IA · MODE COURS COMPLET PERMANENT
+                Studio IA
               </span>
             </div>
             <span className="font-mono text-[10px] uppercase tracking-wider text-stone">
-              {selectedDocIds.length} SOURCE
-              {selectedDocIds.length > 1 ? "S" : ""} SÉLECTIONNÉE
-              {selectedDocIds.length > 1 ? "S" : ""}
+              {selectedDocIds.length} source{selectedDocIds.length > 1 ? "s" : ""}
             </span>
           </div>
 
           {!canGenerateAi && (
-            <div className="mb-3 flex items-start gap-2.5 border border-carmine/40 bg-carmine/10 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-ink">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-carmine" />
-              <span>
-                <strong className="uppercase text-carmine">
-                  GÉNÉRATION IA PAR LES UTILISATEURS TEMPORAIREMENT DÉSACTIVÉE
-                  PAR L&apos;ADMINISTRATION
-                </strong>{" "}
-                — Toutes les fiches, flashcards et quiz enregistrés restent
-                consultables ci-dessous.
-              </span>
+            <div className="mb-3 flex items-center gap-2 border border-carmine/40 bg-carmine/10 px-3 py-2 font-mono text-[11px] text-ink">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-carmine" />
+              <span>Génération IA désactivée par l&apos;admin.</span>
             </div>
           )}
 
@@ -596,13 +648,13 @@ export function NotebookStudioPanel({
 
           <div className="mb-3 space-y-2 border border-border bg-paper p-3">
             <label className="block font-mono text-[10px] font-bold uppercase tracking-wider text-ink">
-              CONTEXTE &amp; CE QUE JE VEUX COMPRENDRE (MODE CUSTOM · OPTIONNEL)
+              Cibler un point (optionnel)
             </label>
             <textarea
-              rows={3}
+              rows={2}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Décrivez précisément ce que vous voulez travailler ou ne comprenez pas encore — ex : « Je bloque sur les mécanismes de compensation acido-basique », « Pièges entre l'anatomie du carpe et du tarse », « Cas pratiques de posologie »..."
+              placeholder="Ex : compensation acido-basique, pièges carpe/tarse..."
               className="w-full border border-border bg-card px-3 py-2 text-sm text-ink placeholder:text-stone focus:border-ink focus:outline-none"
             />
             <div className="flex flex-wrap gap-1.5">
@@ -611,7 +663,7 @@ export function NotebookStudioPanel({
                   key={chip}
                   type="button"
                   onClick={() => appendContextChip(chip)}
-                  className="border border-border bg-card px-2 py-1 font-mono text-[9px] uppercase tracking-wider text-stone transition-colors hover:border-ink hover:bg-pinned hover:text-ink"
+                  className="border border-border bg-card px-2 py-0.5 font-mono text-[9px] uppercase tracking-wider text-stone transition-colors hover:border-ink hover:bg-pinned hover:text-ink"
                 >
                   + {chip}
                 </button>
@@ -627,15 +679,8 @@ export function NotebookStudioPanel({
                 onChange={(e) => setWantPublic(e.target.checked)}
                 className="h-3.5 w-3.5 accent-ink"
               />
-              <span>PARTAGER AVEC LA PROMO ({ueCode})</span>
+              <span>Partager à {ueCode}</span>
             </label>
-            <span className="font-mono text-[10px] text-stone">
-              <strong className="text-ink">
-                MODE COURS COMPLET TOUJOURS ACTIF
-              </strong>{" "}
-              : analyse l&apos;intégralité du polycopié (PUBLIC = partagé à
-              l&apos;UE · PRIVÉ = visible par vous seul).
-            </span>
           </div>
 
           {(generatingKind || regeneratingId) && (
@@ -661,7 +706,7 @@ export function NotebookStudioPanel({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             <button
               type="button"
               disabled={
@@ -669,24 +714,46 @@ export function NotebookStudioPanel({
                 Boolean(generatingKind) ||
                 selectedDocIds.length === 0
               }
-              onClick={() => handleGenerate("QUIZ")}
+              onClick={() => handleGenerate("QUIZ", "AUTO")}
               className="flex flex-col items-center justify-center gap-1 border border-ink bg-ink px-3 py-2.5 font-mono text-[10px] uppercase tracking-wider text-card hover:bg-ink/90 disabled:opacity-50"
             >
               <span className="inline-flex items-center gap-1.5">
-                {generatingKind === "QUIZ" ? (
+                {generatingActionKey === "QUIZ" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <ListChecks className="h-3.5 w-3.5" />
                 )}
-                <span>QUIZ COMPLET</span>
+                <span>Quiz</span>
               </span>
               <span className="text-[8px] opacity-80">
                 {selectionMissingPublicKind("QUIZ")
-                  ? "AUTO-PUBLIC · COURS COMPLET"
+                  ? "Public"
                   : wantPublic
-                  ? "PUBLIC · COURS COMPLET"
-                  : "PRIVÉ · COURS COMPLET"}
+                  ? "Public"
+                  : "Privé"}
               </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={
+                !canGenerateAi ||
+                Boolean(generatingKind) ||
+                selectedDocIds.length === 0
+              }
+              onClick={() => handleGenerate("QUIZ", "VISUAL_PRIORITY")}
+              title="Extraire photos & schémas à légender en quiz complet"
+              className="flex flex-col items-center justify-center gap-1 border border-amber bg-amber/15 px-3 py-2.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:bg-amber/25 disabled:opacity-50"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {generatingActionKey === "QUIZ_VISUAL" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber" />
+                ) : (
+                  <ImageIcon className="h-3.5 w-3.5 text-amber" />
+                )}
+                <span>Quiz Visuel</span>
+              </span>
+              <span className="text-[8px] text-stone">Images &amp; Schémas</span>
             </button>
 
             <button
@@ -700,12 +767,12 @@ export function NotebookStudioPanel({
               className="flex flex-col items-center justify-center gap-1 border border-border bg-paper px-3 py-2.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned disabled:opacity-50"
             >
               <span className="inline-flex items-center gap-1.5">
-                {generatingKind === "FLASHCARDS" ? (
+                {generatingActionKey === "FLASHCARDS" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Layers className="h-3.5 w-3.5" />
                 )}
-                <span>FLASHCARDS COMPLÈTES</span>
+                <span>Flashcards</span>
               </span>
               <span
                 className={`text-[8px] ${
@@ -714,11 +781,9 @@ export function NotebookStudioPanel({
                     : "text-stone"
                 }`}
               >
-                {selectionMissingPublicKind("FLASHCARDS")
-                  ? "AUTO-PUBLIC · COURS COMPLET"
-                  : wantPublic
-                  ? "PUBLIC · COURS COMPLET"
-                  : "PRIVÉ · COURS COMPLET"}
+                {selectionMissingPublicKind("FLASHCARDS") || wantPublic
+                  ? "Public"
+                  : "Privé"}
               </span>
             </button>
 
@@ -733,12 +798,12 @@ export function NotebookStudioPanel({
               className="flex flex-col items-center justify-center gap-1 border border-border bg-paper px-3 py-2.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned disabled:opacity-50"
             >
               <span className="inline-flex items-center gap-1.5">
-                {generatingKind === "SUMMARY" ? (
+                {generatingActionKey === "SUMMARY" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <BookOpen className="h-3.5 w-3.5" />
                 )}
-                <span>FICHE COURS COMPLÈTE</span>
+                <span>Fiche</span>
               </span>
               <span
                 className={`text-[8px] ${
@@ -747,11 +812,9 @@ export function NotebookStudioPanel({
                     : "text-stone"
                 }`}
               >
-                {selectionMissingPublicKind("SUMMARY")
-                  ? "AUTO-PUBLIC · COURS COMPLET"
-                  : wantPublic
-                  ? "PUBLIC · COURS COMPLET"
-                  : "PRIVÉ · COURS COMPLET"}
+                {selectionMissingPublicKind("SUMMARY") || wantPublic
+                  ? "Public"
+                  : "Privé"}
               </span>
             </button>
 
@@ -766,12 +829,12 @@ export function NotebookStudioPanel({
               className="flex flex-col items-center justify-center gap-1 border border-border bg-paper px-3 py-2.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned disabled:opacity-50"
             >
               <span className="inline-flex items-center gap-1.5">
-                {generatingKind === "SVG_DIAGRAM" ? (
+                {generatingActionKey === "SVG_DIAGRAM" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <FileCode2 className="h-3.5 w-3.5" />
                 )}
-                <span>SCHÉMA .SVG</span>
+                <span>Schéma SVG</span>
               </span>
               <span
                 className={`text-[8px] ${
@@ -780,11 +843,9 @@ export function NotebookStudioPanel({
                     : "text-stone"
                 }`}
               >
-                {selectionMissingPublicKind("SVG_DIAGRAM")
-                  ? "AUTO-PUBLIC · COURS COMPLET"
-                  : wantPublic
-                  ? "PUBLIC · COURS COMPLET"
-                  : "PRIVÉ · COURS COMPLET"}
+                {selectionMissingPublicKind("SVG_DIAGRAM") || wantPublic
+                  ? "Public"
+                  : "Privé"}
               </span>
             </button>
           </div>
@@ -861,12 +922,10 @@ export function NotebookStudioPanel({
           <div className="border border-border bg-card p-10 text-center">
             <FileText className="mx-auto mb-3 h-6 w-6 text-stone" />
             <p className="font-mono text-xs font-bold uppercase tracking-wider text-ink">
-              ATELIER NOTEBOOK PRÊT POUR {ueCode}
+              Studio {ueCode}
             </p>
-            <p className="mx-auto mt-1.5 max-w-md text-sm text-stone">
-              Sélectionnez vos polycopiés ou notes à gauche puis générez un
-              schéma vectoriel téléchargeable en <code>.svg</code>, un jeu de
-              flashcards, un quiz ciblé ou une fiche synthèse.
+            <p className="mx-auto mt-1 text-xs text-stone">
+              Sélectionnez des sources à gauche puis lancez une génération.
             </p>
           </div>
         )}

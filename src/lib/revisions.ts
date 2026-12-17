@@ -15,6 +15,7 @@ import {
   normalizeTextForMatch,
 } from "@/lib/question-grading";
 import { hasUsableText, normalizePdfExtractedText } from "@/lib/pdf";
+import type { OcclusionMask, SpoilerMaskRect } from "@/lib/quiz-types";
 import { getSystemSettings } from "@/lib/system-settings";
 import { getAllUeMetaMap } from "@/lib/ue-meta";
 import { getUserAccountMeta } from "@/lib/user-schema";
@@ -27,7 +28,8 @@ export type QuestionType =
   | "QROC"
   | "FLASHCARD"
   | "FILL_BLANK"
-  | "IMAGE_POINT";
+  | "IMAGE_POINT"
+  | "IMAGE_OCCLUSION";
 
 export interface RevisionQuestion {
   id: string;
@@ -44,6 +46,14 @@ export interface RevisionQuestion {
   prompt: string;
   explanation: string;
   generatedByAi?: boolean;
+  // Visual attachment & spoiler masks
+  imageUrl?: string;
+  imageDataUrl?: string;
+  imageCaption?: string;
+  spoilerMasks?: SpoilerMaskRect[];
+  // IMAGE_OCCLUSION
+  masks?: OcclusionMask[];
+  showWordBank?: boolean;
   // QCU / QCM
   options?: string[];
   correctIndices?: number[];
@@ -75,7 +85,8 @@ export interface ImagePointAnswer {
 export type RevisionAnswerValue =
   | number[] // QCU / QCM
   | string // QROC / FLASHCARD ("KNOWN" | "REVIEW") / FILL_BLANK
-  | ImagePointAnswer; // IMAGE_POINT
+  | ImagePointAnswer // IMAGE_POINT
+  | Record<string, string>; // IMAGE_OCCLUSION: maskId -> typed legend
 
 let schemaEnsured = false;
 
@@ -666,7 +677,8 @@ export function hasGenericPlaceholderLeak(text?: string | null): boolean {
 export function isLowQualityExcerptQuestion(
   prompt: string,
   options?: string[],
-  answerOrBack?: string
+  answerOrBack?: string,
+  hasAttachedImage = false
 ): boolean {
   const trimmedPrompt = prompt.trim();
   if (!trimmedPrompt || trimmedPrompt.length < 10) {
@@ -679,7 +691,7 @@ export function isLowQualityExcerptQuestion(
   ) {
     return true;
   }
-  if (BLIND_MEDIA_OR_CONTEXT_RE.test(trimmedPrompt)) {
+  if (!hasAttachedImage && BLIND_MEDIA_OR_CONTEXT_RE.test(trimmedPrompt)) {
     return true;
   }
   if (ADMIN_QUESTION_TOPIC_RE.test(trimmedPrompt)) {
@@ -701,7 +713,7 @@ export function isLowQualityExcerptQuestion(
     ) {
       return true;
     }
-    if (BLIND_MEDIA_OR_CONTEXT_RE.test(answerOrBack)) {
+    if (!hasAttachedImage && BLIND_MEDIA_OR_CONTEXT_RE.test(answerOrBack)) {
       return true;
     }
   }
@@ -2569,6 +2581,53 @@ export async function generateQuizQuestions(options?: {
       generatedPrompts.push(bq.prompt);
       questions.push(bq);
     }
+  }
+
+  // Blend existing visual / IMAGE_OCCLUSION studio questions into daily quizzes & mock exams
+  try {
+    const visualBudget = Math.min(3, Math.floor(requestedCount / 3));
+    if (visualBudget > 0 && targetUeId) {
+      const studioQuizzes = await prisma.studyArtifact.findMany({
+        where: { ueId: targetUeId, kind: "QUIZ", isPublic: true },
+        orderBy: { createdAt: "desc" },
+        take: 6,
+        select: { contentJson: true },
+      });
+      const visualPool: RevisionQuestion[] = [];
+      for (const art of studioQuizzes) {
+        try {
+          const parsed = JSON.parse(art.contentJson) as {
+            questions?: RevisionQuestion[];
+          };
+          if (!Array.isArray(parsed.questions)) continue;
+          for (const q of parsed.questions) {
+            if (
+              q &&
+              (q.type === "IMAGE_OCCLUSION" || Boolean(q.imageUrl)) &&
+              (q.type !== "IMAGE_OCCLUSION" ||
+                (Array.isArray(q.masks) && q.masks.length >= 2))
+            ) {
+              visualPool.push({
+                ...q,
+                id: `vq-blend-${crypto.randomUUID().slice(0, 6)}`,
+              });
+            }
+          }
+        } catch {
+          // Ignore malformed artifact JSON
+        }
+      }
+      if (visualPool.length > 0) {
+        const pickedVisual = shuffle(visualPool).slice(0, visualBudget);
+        const textHead = questions.slice(
+          0,
+          Math.max(0, requestedCount - pickedVisual.length)
+        );
+        return [...pickedVisual, ...textHead].slice(0, requestedCount);
+      }
+    }
+  } catch {
+    // Non-fatal blend fallback
   }
 
   return questions.slice(0, requestedCount);

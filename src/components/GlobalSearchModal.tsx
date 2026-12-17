@@ -13,6 +13,12 @@ import {
   X,
 } from "lucide-react";
 
+import {
+  formatPageOrUnitLabel,
+  getFileBadgeLabel,
+  getFileKind,
+} from "@/lib/file-types";
+
 interface SearchResultsPayload {
   ues: Array<{
     id: string;
@@ -25,6 +31,7 @@ interface SearchResultsPayload {
     id: string;
     title: string;
     fileName: string;
+    mimeType?: string;
     pageCount: number;
     chapterTitle: string;
     ueId: string;
@@ -156,7 +163,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Rechercher un terme dans tous les PDF, UE, quiz ou tableaux blancs..."
+            placeholder="Rechercher un cours, terme, UE, quiz..."
             className="flex-1 bg-transparent text-sm text-ink placeholder:text-stone focus:outline-none"
           />
           <button
@@ -173,11 +180,10 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
           {query.trim().length < 2 ? (
             <div className="p-8 text-center">
               <p className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-                INDEXATION GLOBALE · INTÉRIEUR DES POLYCOPIÉS PDF &amp; ESPACES
+                Recherche globale
               </p>
               <p className="mt-1.5 font-mono text-[11px] uppercase tracking-wider text-stone">
-                TAPEZ AU MOINS 2 CARACTÈRES (EX. : « GLASGOW », « HÉMOLYSE »,
-                « UE-101 »)
+                Cours · UE · Quiz · Tableaux (min. 2 caractères)
               </p>
             </div>
           ) : totalCount === 0 && !loading ? (
@@ -190,7 +196,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
               {results.chunks.length > 0 && (
                 <div className="p-3">
                   <p className="mb-2 px-1 font-mono text-[10px] font-bold uppercase tracking-wider text-stone">
-                    DANS LE TEXTE DES COURS PDF ({results.chunks.length})
+                    Dans les cours ({results.chunks.length})
                   </p>
                   <div className="space-y-1.5">
                     {results.chunks.map((c) => (
@@ -215,7 +221,9 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
                               {c.documentTitle}
                             </span>
                             <span className="border border-ink bg-ink px-1.5 py-0.5 font-bold text-card">
-                              PAGE {c.pageNumber}
+                              {getFileKind(c.fileName) === "PPTX"
+                                ? `DIAPO ${c.pageNumber}`
+                                : `P. ${c.pageNumber}`}
                             </span>
                           </div>
                           <p className="mt-1 line-clamp-2 text-xs text-stone">
@@ -262,7 +270,7 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
               {results.documents.length > 0 && (
                 <div className="p-3">
                   <p className="mb-2 px-1 font-mono text-[10px] font-bold uppercase tracking-wider text-stone">
-                    FICHIERS PDF ({results.documents.length})
+                    Fichiers ({results.documents.length})
                   </p>
                   <div className="space-y-1">
                     {results.documents.map((d) => (
@@ -278,11 +286,22 @@ export function GlobalSearchModal({ isOpen, onClose }: GlobalSearchModalProps) {
                       >
                         <div className="flex min-w-0 items-center gap-2">
                           <FileText className="h-3.5 w-3.5 shrink-0 text-ink" />
+                          <span className="border border-border bg-card px-1 py-0.5 font-mono text-[9px] uppercase text-stone">
+                            {getFileBadgeLabel(d.fileName, d.mimeType)}
+                          </span>
                           <span className="truncate text-xs font-semibold text-ink">
                             {d.title}
                           </span>
-                          <span className="font-mono text-[10px] uppercase text-stone">
-                            ({d.ueCode} · {d.pageCount}P)
+                          <span className="shrink-0 font-mono text-[10px] uppercase text-stone">
+                            ({d.ueCode}
+                            {(() => {
+                              const unit = formatPageOrUnitLabel(
+                                getFileKind(d.fileName, d.mimeType),
+                                d.pageCount
+                              );
+                              return unit ? ` · ${unit}` : "";
+                            })()}
+                            )
                           </span>
                         </div>
                         <ArrowRight className="h-3.5 w-3.5 shrink-0 text-stone" />

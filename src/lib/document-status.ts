@@ -1,6 +1,6 @@
 import { prisma } from "@/lib/prisma";
 
-export type DocumentProcessingStatus = "PENDING" | "READY" | "ERROR";
+export type DocumentProcessingStatus = "PENDING" | "READY" | "MEDIA" | "ERROR";
 
 export interface DocumentStatusMeta {
   processingStatus: DocumentProcessingStatus;
@@ -16,7 +16,7 @@ interface RawDocumentStatusRow {
 let documentStatusSchemaEnsured = false;
 
 /**
- * Ensures runtime columns "processingStatus" and "processingError" exist on "Document".
+ * Ensures runtime columns "processingStatus" and "processingError" and indexes exist on "Document".
  * Strictly 1 SQL command per $executeRawUnsafe call (PostgreSQL 42601 rule).
  */
 export async function ensureDocumentStatusSchema(): Promise<void> {
@@ -28,6 +28,12 @@ export async function ensureDocumentStatusSchema(): Promise<void> {
     await prisma.$executeRawUnsafe(`
       ALTER TABLE "Document" ADD COLUMN IF NOT EXISTS "processingError" TEXT;
     `);
+    await prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "Document_chapterId_idx" ON "Document"("chapterId");
+    `);
+    await prisma.$executeRawUnsafe(`
+      CREATE INDEX IF NOT EXISTS "Document_isIndexed_idx" ON "Document"("isIndexed");
+    `);
     documentStatusSchemaEnsured = true;
   } catch (err) {
     console.warn("[DocumentStatus] Schema check warning:", err);
@@ -38,6 +44,7 @@ function normalizeStatus(raw: string | null | undefined): DocumentProcessingStat
   const upper = (raw || "").trim().toUpperCase();
   if (upper === "ERROR") return "ERROR";
   if (upper === "READY") return "READY";
+  if (upper === "MEDIA") return "MEDIA";
   return "PENDING";
 }
 

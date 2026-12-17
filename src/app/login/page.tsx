@@ -69,10 +69,10 @@ export default function LoginPage() {
           </div>
           <div>
             <h1 className="text-base font-bold tracking-tight">
-              ARA · PROMO WORKSPACE
+              ARA
             </h1>
             <p className="font-mono text-[11px] uppercase tracking-wider text-stone">
-              AUTHENTIFICATION LOCALE SÉCURISÉE
+              Connexion
             </p>
           </div>
         </div>

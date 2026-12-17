@@ -69,6 +69,7 @@ export async function GET(req: Request) {
           id: true,
           title: true,
           fileName: true,
+          mimeType: true,
           category: true,
           pageCount: true,
           chapter: {
@@ -196,6 +197,7 @@ export async function GET(req: Request) {
       id: d.id,
       title: d.title,
       fileName: d.fileName,
+      mimeType: d.mimeType,
       category: d.category,
       pageCount: d.pageCount,
       chapterTitle: d.chapter.title,

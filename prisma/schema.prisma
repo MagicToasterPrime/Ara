@@ -116,6 +116,8 @@ model Chapter {
 
   ue        UE         @relation(fields: [ueId], references: [id], onDelete: Cascade)
   documents Document[]
+
+  @@index([ueId, order])
 }
 
 model Document {
@@ -139,6 +141,8 @@ model Document {
   author  User             @relation(fields: [authorId], references: [id], onDelete: Cascade)
   upvotes DocumentUpvote[]
   chunks  DocumentChunk[]
+
+  @@index([chapterId])
 }
 
 model DocumentUpvote {

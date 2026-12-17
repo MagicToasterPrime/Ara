@@ -113,10 +113,10 @@ export default function RegisterPage() {
           </div>
           <div>
             <h1 className="text-base font-bold tracking-tight">
-              ARA · INSCRIPTION PROMOTION
+              ARA · Inscription
             </h1>
             <p className="font-mono text-[11px] uppercase tracking-wider text-stone">
-              CRÉATION D&apos;IDENTIFIANT LOCAL
+              Nouveau compte
             </p>
           </div>
         </div>
@@ -148,17 +148,11 @@ export default function RegisterPage() {
             <div>
               <p className="font-mono text-[11px] font-semibold uppercase tracking-wider">
                 {inviteCodeEnabled
-                  ? "VALIDATION ADMIN OU CODE D'ACCÈS"
-                  : "VALIDATION ADMIN REQUISE"}
+                  ? "Validation admin ou code d'accès"
+                  : "Validation admin requise"}
               </p>
-              <p className="mt-0.5 text-xs leading-relaxed text-stone">
-                Pour protéger l&apos;espace de la promotion, chaque nouveau compte
-                est soumis à validation par un administrateur (
-                <span className="font-mono text-ink">YEAR_ADMIN</span>) —{" "}
-                <span className="text-ink">
-                  ou activé immédiatement si vous renseignez un code
-                  d&apos;invitation valide.
-                </span>
+              <p className="mt-0.5 text-xs text-stone">
+                Validé par un admin, ou immédiat avec un code d&apos;invitation.
               </p>
             </div>
           </div>
@@ -307,12 +301,8 @@ export default function RegisterPage() {
                     autoComplete="off"
                     className="w-full border border-border bg-paper px-3 py-2.5 font-mono text-sm uppercase tracking-wider text-ink placeholder:font-sans placeholder:normal-case placeholder:tracking-normal placeholder:text-stone/60 focus:border-ink focus:outline-none"
                   />
-                  <p className="mt-1.5 text-[11px] leading-relaxed text-stone">
-                    {inviteCode.trim().length > 0
-                      ? "Avec un code d'accès valide, votre compte sera activé immédiatement sans attendre la validation d'un administrateur."
-                      : inviteCodeEnabled
-                      ? "Un code d'invitation promotion est actuellement actif. Saisissez-le pour accéder directement à la plateforme sans attente."
-                      : "Optionnel : si votre délégué ou administrateur vous a transmis un code d'invitation, saisissez-le pour accéder directement à la plateforme."}
+                  <p className="mt-1 text-[11px] text-stone">
+                    Laissez vide si vous n&apos;avez pas de code.
                   </p>
                 </div>
               )}

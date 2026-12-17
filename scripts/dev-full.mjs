@@ -124,6 +124,11 @@ async function startEmbeddedPgvector() {
     ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "totalRevisionPoints" INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE "Document" ADD COLUMN IF NOT EXISTS "processingStatus" TEXT NOT NULL DEFAULT 'PENDING';
     ALTER TABLE "Document" ADD COLUMN IF NOT EXISTS "processingError" TEXT;
+    ALTER TABLE "Chapter" ADD COLUMN IF NOT EXISTS "theme" TEXT NOT NULL DEFAULT '';
+    ALTER TABLE "Chapter" ADD COLUMN IF NOT EXISTS "parentId" TEXT;
+    CREATE INDEX IF NOT EXISTS "Chapter_ueId_order_idx" ON "Chapter"("ueId", "order");
+    CREATE INDEX IF NOT EXISTS "Document_chapterId_idx" ON "Document"("chapterId");
+    CREATE INDEX IF NOT EXISTS "Document_isIndexed_idx" ON "Document"("isIndexed");
     CREATE TABLE IF NOT EXISTS "DailyRevisionSession" (
       "id" TEXT NOT NULL,
       "userId" TEXT NOT NULL,

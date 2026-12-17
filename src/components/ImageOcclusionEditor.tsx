@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -10,26 +10,45 @@ import {
   ImagePlus,
   Loader2,
   MousePointerClick,
+  Sparkles,
   Trash2,
 } from "lucide-react";
-import { renderPdfPageToDataUrl } from "@/lib/pdf-client";
+import { getFileKind } from "@/lib/file-types";
+import {
+  extractPdfPageTextBoxes,
+  renderPdfPageToDataUrl,
+} from "@/lib/pdf-client";
 import type { OcclusionMask } from "@/lib/quiz-types";
 
 export interface PdfPickerDoc {
   id: string;
   title: string;
   fileName: string;
+  mimeType?: string;
   pageCount: number;
+}
+
+interface ExtractedDocImgThumb {
+  id: string;
+  pageNumber: number;
+  imageFileName: string;
+  imageUrl: string;
+  slideTitle: string;
+  contextText: string;
 }
 
 interface ImageOcclusionEditorProps {
   documents: PdfPickerDoc[];
   imageDataUrl: string;
+  imageUrl?: string;
   masks: OcclusionMask[];
   sourceDocId?: string;
   sourcePageNumber?: number;
+  autoDetectOnMount?: boolean;
+  onSuggestedPrompt?: (prompt: string) => void;
   onChange: (next: {
     imageDataUrl: string;
+    imageUrl?: string;
     masks: OcclusionMask[];
     sourceDocId?: string;
     sourcePageNumber?: number;
@@ -68,17 +87,32 @@ function resizeImageFileToDataUrl(
 export function ImageOcclusionEditor({
   documents,
   imageDataUrl,
+  imageUrl,
   masks,
   sourceDocId,
   sourcePageNumber,
+  autoDetectOnMount = false,
+  onSuggestedPrompt,
   onChange,
 }: ImageOcclusionEditorProps) {
+  const compatibleDocs = documents.filter((d) => {
+    const k = getFileKind(d.fileName, d.mimeType);
+    return k === "PDF" || k === "IMAGE" || k === "PPTX" || k === "DOCX";
+  });
+
   const [selectedDocId, setSelectedDocId] = useState<string>(
-    sourceDocId || documents[0]?.id || ""
+    sourceDocId || compatibleDocs[0]?.id || ""
   );
   const [pdfPage, setPdfPage] = useState<number>(sourcePageNumber || 1);
   const [capturingPdf, setCapturingPdf] = useState(false);
+  const [extractedThumbs, setExtractedThumbs] = useState<
+    ExtractedDocImgThumb[]
+  >([]);
+  const [loadingThumbs, setLoadingThumbs] = useState(false);
+  const [autoDetecting, setAutoDetecting] = useState(false);
+  const [detectInfo, setDetectInfo] = useState<string | null>(null);
   const [previewMasksOpaque, setPreviewMasksOpaque] = useState(true);
+  const autoTriggeredRef = useRef(false);
 
   // Drag rectangle drawing state
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -91,24 +125,192 @@ export function ImageOcclusionEditor({
   } | null>(null);
 
   useEffect(() => {
-    if (!selectedDocId && documents.length > 0) {
-      setSelectedDocId(documents[0].id);
+    if (!selectedDocId && compatibleDocs.length > 0) {
+      setSelectedDocId(compatibleDocs[0].id);
     }
-  }, [documents, selectedDocId]);
+  }, [compatibleDocs, selectedDocId]);
 
-  const activePdfDoc = documents.find((d) => d.id === selectedDocId);
+  const activeDoc = compatibleDocs.find((d) => d.id === selectedDocId);
+  const activeKind = activeDoc
+    ? getFileKind(activeDoc.fileName, activeDoc.mimeType)
+    : "PDF";
+  const activeIsPdf = activeKind === "PDF";
+  const activeIsImage = activeKind === "IMAGE";
 
-  async function handleCapturePdfPage() {
+  useEffect(() => {
+    if (!selectedDocId || activeIsImage) {
+      setExtractedThumbs([]);
+      return;
+    }
+    let active = true;
+    setLoadingThumbs(true);
+    fetch(`/api/documents/${selectedDocId}/images`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { images?: ExtractedDocImgThumb[] } | null) => {
+        if (active) {
+          setExtractedThumbs(data?.images || []);
+        }
+      })
+      .catch(() => {
+        if (active) setExtractedThumbs([]);
+      })
+      .finally(() => {
+        if (active) setLoadingThumbs(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedDocId, activeIsImage]);
+
+  const displayedSrc = imageUrl || imageDataUrl;
+
+  const handleAutoDetectMasks = useCallback(async () => {
+    if (!displayedSrc || autoDetecting) return;
+    setAutoDetecting(true);
+    setDetectInfo(null);
+    try {
+      let pdfTextBoxes;
+      if (sourceDocId && sourcePageNumber && !imageUrl) {
+        pdfTextBoxes = await extractPdfPageTextBoxes(
+          sourceDocId,
+          sourcePageNumber
+        );
+      }
+
+      const imgUrlMatch = imageUrl
+        ? /^\/api\/documents\/([^/]+)\/images\/([^/?]+)/.exec(imageUrl)
+        : null;
+
+      const thumbMeta = imageUrl
+        ? extractedThumbs.find((t) => t.imageUrl === imageUrl)
+        : undefined;
+
+      const res = await fetch("/api/ai/occlusion", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(imgUrlMatch
+            ? {
+                documentId: imgUrlMatch[1],
+                imageFileName: imgUrlMatch[2],
+              }
+            : { imageDataUrl }),
+          pdfTextBoxes,
+          slideTitle: thumbMeta?.slideTitle,
+          contextText: thumbMeta?.contextText,
+          useAiRefinement: true,
+        }),
+      });
+
+      if (!res.ok) {
+        setDetectInfo("Détection impossible sur cette image.");
+        return;
+      }
+
+      const data = (await res.json()) as {
+        masks?: OcclusionMask[];
+        suggestedPrompt?: string;
+        usedVisionAi?: boolean;
+      };
+
+      const detected = Array.isArray(data.masks) ? data.masks : [];
+      if (detected.length === 0) {
+        setDetectInfo("Aucun texte détecté — tracez les caches à la souris.");
+        return;
+      }
+
+      onChange({
+        imageDataUrl,
+        imageUrl,
+        masks: detected,
+        sourceDocId,
+        sourcePageNumber,
+      });
+      if (data.suggestedPrompt) {
+        onSuggestedPrompt?.(data.suggestedPrompt);
+      }
+      setDetectInfo(
+        `${detected.length} cache${detected.length > 1 ? "s" : ""} généré${
+          detected.length > 1 ? "s" : ""
+        }${data.usedVisionAi ? " (OCR + Vision IA)" : " (OCR)"}`
+      );
+    } finally {
+      setAutoDetecting(false);
+    }
+  }, [
+    displayedSrc,
+    autoDetecting,
+    sourceDocId,
+    sourcePageNumber,
+    imageUrl,
+    extractedThumbs,
+    imageDataUrl,
+    onChange,
+    onSuggestedPrompt,
+  ]);
+
+  useEffect(() => {
+    if (
+      autoDetectOnMount &&
+      !autoTriggeredRef.current &&
+      displayedSrc &&
+      masks.length === 0
+    ) {
+      autoTriggeredRef.current = true;
+      void handleAutoDetectMasks();
+    }
+  }, [autoDetectOnMount, displayedSrc, masks.length, handleAutoDetectMasks]);
+
+  async function handleCaptureDocSource() {
     if (!selectedDocId || capturingPdf) return;
     setCapturingPdf(true);
+    setDetectInfo(null);
     try {
-      const dataUrl = await renderPdfPageToDataUrl(selectedDocId, pdfPage, 1050);
-      if (dataUrl) {
+      if (activeIsImage) {
+        const res = await fetch(`/api/files/${selectedDocId}`);
+        if (res.ok) {
+          const blob = await res.blob();
+          const dataUrl = await resizeImageFileToDataUrl(
+            new File([blob], activeDoc?.fileName || "image.png", {
+              type: blob.type,
+            })
+          );
+          if (dataUrl) {
+            onChange({
+              imageDataUrl: dataUrl,
+              imageUrl: undefined,
+              masks: [],
+              sourceDocId: selectedDocId,
+              sourcePageNumber: 1,
+            });
+          }
+        }
+        return;
+      }
+
+      if (activeIsPdf) {
+        const dataUrl = await renderPdfPageToDataUrl(
+          selectedDocId,
+          pdfPage,
+          1050
+        );
+        if (dataUrl) {
+          onChange({
+            imageDataUrl: dataUrl,
+            imageUrl: undefined,
+            masks: [],
+            sourceDocId: selectedDocId,
+            sourcePageNumber: pdfPage,
+          });
+        }
+      } else if (extractedThumbs.length > 0) {
+        const first = extractedThumbs[0];
         onChange({
-          imageDataUrl: dataUrl,
+          imageDataUrl: "",
+          imageUrl: first.imageUrl,
           masks: [],
           sourceDocId: selectedDocId,
-          sourcePageNumber: pdfPage,
+          sourcePageNumber: first.pageNumber,
         });
       }
     } finally {
@@ -121,8 +323,10 @@ export function ImageOcclusionEditor({
     if (!file) return;
     try {
       const dataUrl = await resizeImageFileToDataUrl(file);
+      setDetectInfo(null);
       onChange({
         imageDataUrl: dataUrl,
+        imageUrl: undefined,
         masks: [],
         sourceDocId: undefined,
         sourcePageNumber: undefined,
@@ -137,13 +341,19 @@ export function ImageOcclusionEditor({
     if (!rect || rect.width === 0 || rect.height === 0) {
       return { x: 0, y: 0 };
     }
-    const x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-    const y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+    const x = Math.max(
+      0,
+      Math.min(100, ((e.clientX - rect.left) / rect.width) * 100)
+    );
+    const y = Math.max(
+      0,
+      Math.min(100, ((e.clientY - rect.top) / rect.height) * 100)
+    );
     return { x, y };
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (!imageDataUrl) return;
+    if (!displayedSrc) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = getRelativeCoords(e);
     setDragStart(pt);
@@ -170,7 +380,6 @@ export function ImageOcclusionEditor({
     setDragStart(null);
     setDragCurrent(null);
 
-    // Ignore accidental micro-clicks (< 2% width or height)
     if (w < 2 || h < 1.5) return;
 
     const nextIndex = masks.length + 1;
@@ -186,6 +395,7 @@ export function ImageOcclusionEditor({
 
     onChange({
       imageDataUrl,
+      imageUrl,
       masks: [...masks, newMask],
       sourceDocId,
       sourcePageNumber,
@@ -195,6 +405,7 @@ export function ImageOcclusionEditor({
   function updateMaskLabel(id: string, label: string) {
     onChange({
       imageDataUrl,
+      imageUrl,
       masks: masks.map((m) => (m.id === id ? { ...m, label } : m)),
       sourceDocId,
       sourcePageNumber,
@@ -207,6 +418,7 @@ export function ImageOcclusionEditor({
       .map((m, idx) => ({ ...m, index: idx + 1 }));
     onChange({
       imageDataUrl,
+      imageUrl,
       masks: filtered,
       sourceDocId,
       sourcePageNumber,
@@ -227,15 +439,14 @@ export function ImageOcclusionEditor({
     <div className="space-y-4 border border-border bg-paper p-4">
       {/* Step A: Pick Image Source */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        {/* Source 1: PDF Page Extractor */}
         <div className="border border-border bg-card p-3">
           <p className="mb-2 flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-ink">
             <FileText className="h-3.5 w-3.5" />
-            <span>1A. CAPTURER UNE PAGE DE PDF</span>
+            <span>1A. Depuis un cours (PDF / PPTX / DOCX / Image)</span>
           </p>
-          {documents.length === 0 ? (
+          {compatibleDocs.length === 0 ? (
             <p className="font-mono text-[10px] text-stone">
-              Aucun PDF disponible. Importez une image à droite.
+              Aucun document compatible.
             </p>
           ) : (
             <div className="space-y-2">
@@ -247,7 +458,7 @@ export function ImageOcclusionEditor({
                 }}
                 className="w-full border border-border bg-paper px-2.5 py-1.5 text-xs text-ink focus:border-ink focus:outline-none"
               >
-                {documents.map((d) => (
+                {compatibleDocs.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.title} ({d.pageCount} p.)
                   </option>
@@ -255,44 +466,102 @@ export function ImageOcclusionEditor({
               </select>
 
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setPdfPage((p) => Math.max(1, p - 1))}
-                    disabled={pdfPage <= 1}
-                    className="border border-border bg-paper p-1 text-ink disabled:opacity-40"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="px-2 font-mono text-[11px] uppercase text-ink">
-                    P. {pdfPage} / {activePdfDoc?.pageCount || 1}
+                {activeIsPdf ? (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setPdfPage((p) => Math.max(1, p - 1))}
+                      disabled={pdfPage <= 1}
+                      className="border border-border bg-paper p-1 text-ink disabled:opacity-40"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="px-2 font-mono text-[11px] uppercase text-ink">
+                      P. {pdfPage} / {activeDoc?.pageCount || 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPdfPage((p) =>
+                          Math.min(activeDoc?.pageCount || 1, p + 1)
+                        )
+                      }
+                      disabled={pdfPage >= (activeDoc?.pageCount || 1)}
+                      className="border border-border bg-paper p-1 text-ink disabled:opacity-40"
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span className="font-mono text-[10px] uppercase text-stone">
+                    {activeKind}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPdfPage((p) =>
-                        Math.min(activePdfDoc?.pageCount || 1, p + 1)
-                      )
-                    }
-                    disabled={pdfPage >= (activePdfDoc?.pageCount || 1)}
-                    className="border border-border bg-paper p-1 text-ink disabled:opacity-40"
-                  >
-                    <ChevronRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                )}
 
                 <button
                   type="button"
-                  disabled={capturingPdf}
-                  onClick={handleCapturePdfPage}
+                  disabled={
+                    capturingPdf ||
+                    (!activeIsPdf && !activeIsImage && extractedThumbs.length === 0)
+                  }
+                  onClick={handleCaptureDocSource}
                   className="inline-flex items-center gap-1 border border-ink bg-ink px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider text-card hover:bg-ink/90 disabled:opacity-50"
                 >
                   {capturingPdf && (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   )}
-                  <span>CAPTURER CETTE PAGE</span>
+                  <span>{activeIsPdf ? "Capturer page" : "Charger"}</span>
                 </button>
               </div>
+
+              {/* Extracted course thumbnails strip */}
+              {loadingThumbs ? (
+                <p className="font-mono text-[10px] text-stone">
+                  Extraction des images...
+                </p>
+              ) : (
+                extractedThumbs.length > 0 && (
+                  <div className="space-y-1 pt-1">
+                    <p className="font-mono text-[9px] uppercase tracking-wider text-stone">
+                      Images extraites ({extractedThumbs.length}) :
+                    </p>
+                    <div className="flex gap-1.5 overflow-x-auto pb-1">
+                      {extractedThumbs.map((th) => (
+                        <button
+                          key={th.id}
+                          type="button"
+                          onClick={() => {
+                            setDetectInfo(null);
+                            onChange({
+                              imageDataUrl: "",
+                              imageUrl: th.imageUrl,
+                              masks: [],
+                              sourceDocId: selectedDocId,
+                              sourcePageNumber: th.pageNumber,
+                            });
+                          }}
+                          title={th.slideTitle || `Page ${th.pageNumber}`}
+                          className={`relative h-12 w-16 shrink-0 overflow-hidden border bg-white ${
+                            imageUrl === th.imageUrl
+                              ? "border-2 border-amber"
+                              : "border-border hover:border-ink"
+                          }`}
+                        >
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={th.imageUrl}
+                            alt={th.slideTitle || `P.${th.pageNumber}`}
+                            className="h-full w-full object-cover"
+                          />
+                          <span className="absolute bottom-0 right-0 bg-ink/80 px-1 font-mono text-[8px] text-card">
+                            p.{th.pageNumber}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              )}
             </div>
           )}
         </div>
@@ -301,7 +570,7 @@ export function ImageOcclusionEditor({
         <div className="border border-border bg-card p-3">
           <p className="mb-2 flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-ink">
             <ImagePlus className="h-3.5 w-3.5" />
-            <span>1B. OU IMPORTER UN SCHÉMA (PNG / JPG)</span>
+            <span>1B. Ou importer une image</span>
           </p>
           <input
             type="file"
@@ -310,41 +579,64 @@ export function ImageOcclusionEditor({
             className="w-full border border-border bg-paper px-2 py-1.5 font-mono text-xs text-ink"
           />
           <p className="mt-1.5 font-mono text-[10px] text-stone">
-            L&apos;image est automatiquement compressée pour le partage promo.
+            Compression auto · Détection IA des légendes disponible.
           </p>
         </div>
       </div>
 
-      {/* Step B: Draw Occlusion Rectangles over Legends */}
-      {imageDataUrl && (
+      {/* Step B: Draw or Auto-Detect Occlusion Rectangles */}
+      {displayedSrc && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border border-border bg-card px-3 py-2">
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-ink">
               <MousePointerClick className="h-3.5 w-3.5 text-amber" />
               <span>
-                2. CLIQUEZ-GLISSEZ SUR LES LÉGENDES POUR LES CACHER ({masks.length} CACHE
-                {masks.length > 1 ? "S" : ""})
+                2. Caches ({masks.length}) — cliquez-glissez ou auto-détectez
               </span>
             </span>
 
-            <button
-              type="button"
-              onClick={() => setPreviewMasksOpaque((p) => !p)}
-              className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink"
-            >
-              {previewMasksOpaque ? (
-                <>
-                  <Eye className="h-3 w-3" />
-                  <span>VOIR SOUS LES CACHES</span>
-                </>
-              ) : (
-                <>
-                  <EyeOff className="h-3 w-3" />
-                  <span>RENDRE LES CACHES OPAQUES</span>
-                </>
-              )}
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={autoDetecting}
+                onClick={() => void handleAutoDetectMasks()}
+                className="inline-flex items-center gap-1.5 border border-ink bg-ink px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-card hover:bg-ink/90 disabled:opacity-50"
+              >
+                {autoDetecting ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-amber" />
+                )}
+                <span>
+                  {autoDetecting ? "Détection..." : "Auto-masquer texte (IA)"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPreviewMasksOpaque((p) => !p)}
+                className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink"
+              >
+                {previewMasksOpaque ? (
+                  <>
+                    <Eye className="h-3 w-3" />
+                    <span>Voir dessous</span>
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3 w-3" />
+                    <span>Masquer</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
+
+          {detectInfo && (
+            <p className="font-mono text-[10px] uppercase tracking-wider text-forest">
+              {detectInfo}
+            </p>
+          )}
 
           <div className="flex justify-center overflow-auto border border-border bg-[#ECEAE3] p-3">
             <div
@@ -356,13 +648,12 @@ export function ImageOcclusionEditor({
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={imageDataUrl}
+                src={displayedSrc}
                 alt="Planche à légender"
                 draggable={false}
                 className="block max-h-[540px] w-auto max-w-full"
               />
 
-              {/* Existing Masks */}
               {masks.map((mask) => (
                 <div
                   key={mask.id}
@@ -382,7 +673,6 @@ export function ImageOcclusionEditor({
                 </div>
               ))}
 
-              {/* Active Drag Preview */}
               {draftRect && (
                 <div
                   style={{
@@ -401,7 +691,7 @@ export function ImageOcclusionEditor({
           {masks.length > 0 && (
             <div className="border border-border bg-card p-3">
               <p className="mb-2 font-mono text-[10px] font-bold uppercase tracking-wider text-stone">
-                3. RENSEIGNEZ LA LÉGENDE ATTENDUE POUR CHAQUE CACHE :
+                3. Légendes attendues :
               </p>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {masks.map((mask) => (
@@ -416,7 +706,7 @@ export function ImageOcclusionEditor({
                       type="text"
                       value={mask.label}
                       onChange={(e) => updateMaskLabel(mask.id, e.target.value)}
-                      placeholder={`Légende exacte pour #${mask.index}...`}
+                      placeholder={`Légende #${mask.index}...`}
                       className="min-w-0 flex-1 border border-border bg-card px-2.5 py-1 text-xs text-ink focus:border-ink focus:outline-none"
                     />
                     <button

@@ -1,6 +1,5 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
@@ -17,49 +16,50 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   CornerDownRight,
+  File as FileIcon,
   FileText,
+  Film,
   Folder,
   FolderOpen,
   FolderPlus,
   FolderTree,
   Globe,
+  Image as ImageIcon,
+  ImagePlus,
   Layers,
-  Loader2,
   Lock,
   MessageSquare,
+  Music,
   Pencil,
   PenTool,
   Pin,
   PinOff,
   Plus,
+  Presentation,
+  Search,
   Sparkles,
+  Table2,
   Timer,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
-import { BulkPdfUploader } from "@/components/BulkPdfUploader";
+import { BulkResourceUploader } from "@/components/BulkResourceUploader";
 import { useSpix } from "@/components/SpixContext";
+import { UniversalDocumentViewer } from "@/components/UniversalDocumentViewer";
 import { UEDiscussionPanel } from "@/components/UEDiscussionPanel";
 import { NotebookStudioPanel } from "@/components/NotebookStudioPanel";
 import { CommunityQuizSection } from "@/components/CommunityQuizSection";
 import { MockExamPanel } from "@/components/MockExamPanel";
 import { formatExamBadge, type ClassLevel } from "@/lib/class-levels";
-
-const CustomPdfReader = dynamic(
-  () =>
-    import("@/components/CustomPdfReader").then((mod) => mod.CustomPdfReader),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="flex h-[560px] items-center justify-center border border-ink bg-card font-mono text-xs uppercase tracking-wider text-stone">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-        <span>INITIALISATION DU LECTEUR PDF...</span>
-      </div>
-    ),
-  }
-);
+import {
+  formatPageOrUnitLabel,
+  getFileBadgeLabel,
+  getFileKind,
+  isTextExtractableFile,
+  type FileKind,
+} from "@/lib/file-types";
 
 interface DocItem {
   id: string;
@@ -78,7 +78,7 @@ interface DocItem {
   category: "OFFICIAL_COURSE" | "STUDENT_NOTE";
   isPinned: boolean;
   isIndexed: boolean;
-  processingStatus?: "PENDING" | "READY" | "ERROR";
+  processingStatus?: "PENDING" | "READY" | "MEDIA" | "ERROR";
   processingError?: string | null;
   pageCount: number;
   createdAt: string;
@@ -183,6 +183,11 @@ function UEWorkspaceContent() {
 
   const [selectedChapterId, setSelectedChapterId] = useState<string>("ALL");
   const [validatedOnly, setValidatedOnly] = useState(false);
+  const [fileQuery, setFileQuery] = useState("");
+  const [typeFilter, setTypeFilter] = useState<FileKind | "ALL">("ALL");
+  const [collapsedCenterNodes, setCollapsedCenterNodes] = useState<
+    Record<string, boolean>
+  >({});
   const [courseViewMode, setCourseViewMode] = useState<"tree" | "category">(
     "tree"
   );
@@ -398,7 +403,7 @@ function UEWorkspaceContent() {
         (c) => !nextSeen.has(c.id)
       );
       const childNodes =
-        depth < 4 ? rawChildren.map((c) => buildNode(c, depth + 1, nextSeen)) : [];
+        depth < 12 ? rawChildren.map((c) => buildNode(c, depth + 1, nextSeen)) : [];
       const totalDocsCount =
         chapter.documents.length +
         childNodes.reduce((sum, child) => sum + child.totalDocsCount, 0);
@@ -554,42 +559,99 @@ function UEWorkspaceContent() {
       if (grp) {
         crumbs.push({ label: grp.label, target: `THEME:${grp.key}` });
       }
-      if (ch.parentId && chapterMap.has(ch.parentId)) {
-        const parent = chapterMap.get(ch.parentId)!;
-        crumbs.push({ label: parent.title, target: parent.id });
+      const chain: ChapterItem[] = [];
+      const seen = new Set<string>();
+      let curr: ChapterItem | undefined = ch;
+      while (curr && !seen.has(curr.id)) {
+        seen.add(curr.id);
+        chain.unshift(curr);
+        curr =
+          curr.parentId && chapterMap.has(curr.parentId)
+            ? chapterMap.get(curr.parentId)
+            : undefined;
       }
-      crumbs.push({ label: ch.title, target: ch.id });
+      for (const item of chain) {
+        crumbs.push({ label: item.title, target: item.id });
+      }
     }
     return crumbs;
   }, [ue, selectedChapterId, themeGroups, chapterMap]);
 
+  const availableTypeFilters = useMemo(() => {
+    const present = new Set<FileKind>();
+    for (const d of allUeDocuments) {
+      present.add(getFileKind(d.fileName, d.mimeType));
+    }
+    const ordered: Array<{ kind: FileKind; label: string }> = [
+      { kind: "PDF", label: "PDF" },
+      { kind: "PPTX", label: "Diapos" },
+      { kind: "DOCX", label: "Docs" },
+      { kind: "SPREADSHEET", label: "Tableurs" },
+      { kind: "VIDEO", label: "Vidéos" },
+      { kind: "AUDIO", label: "Audio" },
+      { kind: "IMAGE", label: "Images" },
+      { kind: "TEXT", label: "Texte" },
+    ];
+    return ordered.filter((o) => present.has(o.kind));
+  }, [allUeDocuments]);
+
+  const matchesDocFilters = useCallback(
+    (d: DocItem) => {
+      if (validatedOnly && d.category === "STUDENT_NOTE" && !d.isPinned) {
+        return false;
+      }
+      if (
+        typeFilter !== "ALL" &&
+        getFileKind(d.fileName, d.mimeType) !== typeFilter
+      ) {
+        return false;
+      }
+      const q = fileQuery.trim().toLowerCase();
+      if (q) {
+        const hit =
+          d.title.toLowerCase().includes(q) ||
+          d.fileName.toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    },
+    [validatedOnly, typeFilter, fileQuery]
+  );
+
+  const filteredVisibleDocuments = useMemo(
+    () => visibleDocuments.filter(matchesDocFilters),
+    [visibleDocuments, matchesDocFilters]
+  );
+
   const officialDocs = useMemo(
-    () => visibleDocuments.filter((d) => d.category === "OFFICIAL_COURSE"),
-    [visibleDocuments]
+    () =>
+      filteredVisibleDocuments.filter((d) => d.category === "OFFICIAL_COURSE"),
+    [filteredVisibleDocuments]
   );
 
   const studentNotes = useMemo(
     () =>
-      visibleDocuments.filter(
-        (d) =>
-          d.category === "STUDENT_NOTE" && (!validatedOnly || d.isPinned)
-      ),
-    [visibleDocuments, validatedOnly]
+      filteredVisibleDocuments.filter((d) => d.category === "STUDENT_NOTE"),
+    [filteredVisibleDocuments]
   );
 
   function selectNode(nodeId: string) {
     setSelectedChapterId(nodeId);
     if (nodeId !== "ALL" && !nodeId.startsWith("THEME:")) {
       setUploadChapterId(nodeId);
-      setExpandedChapters((prev) => ({ ...prev, [nodeId]: true }));
-      const ch = chapterMap.get(nodeId);
-      if (ch) {
-        const tKey = (ch.theme || "").trim() || GENERAL_THEME_KEY;
+      const toExpand: Record<string, boolean> = { [nodeId]: true };
+      const seen = new Set<string>([nodeId]);
+      let curr = chapterMap.get(nodeId);
+      if (curr) {
+        const tKey = (curr.theme || "").trim() || GENERAL_THEME_KEY;
         setExpandedThemes((prev) => ({ ...prev, [tKey]: true }));
-        if (ch.parentId) {
-          setExpandedChapters((prev) => ({ ...prev, [ch.parentId!]: true }));
+        while (curr?.parentId && chapterMap.has(curr.parentId) && !seen.has(curr.parentId)) {
+          seen.add(curr.parentId);
+          toExpand[curr.parentId] = true;
+          curr = chapterMap.get(curr.parentId);
         }
       }
+      setExpandedChapters((prev) => ({ ...prev, ...toExpand }));
     } else if (nodeId.startsWith("THEME:")) {
       const tKey = nodeId.slice("THEME:".length);
       setExpandedThemes((prev) => ({ ...prev, [tKey]: true }));
@@ -695,33 +757,89 @@ function UEWorkspaceContent() {
   }
 
   async function handleToggleUpvote(docId: string) {
+    const uid = session?.user?.id;
+    setUe((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        chapters: prev.chapters.map((ch) => ({
+          ...ch,
+          documents: ch.documents.map((d) => {
+            if (d.id !== docId) return d;
+            const nextHas = !d.hasUpvoted;
+            return {
+              ...d,
+              hasUpvoted: nextHas,
+              upvoteCount: Math.max(0, d.upvoteCount + (nextHas ? 1 : -1)),
+            };
+          }),
+        })),
+      };
+    });
     const res = await fetch(`/api/documents/${docId}/upvote`, {
       method: "POST",
     });
-    if (res.ok) {
+    if (!res.ok && uid) {
       await fetchUE();
     }
   }
 
   async function handleTogglePin(doc: DocItem) {
+    const nextPinned = !doc.isPinned;
+    setUe((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        chapters: prev.chapters.map((ch) => ({
+          ...ch,
+          documents: ch.documents.map((d) =>
+            d.id === doc.id ? { ...d, isPinned: nextPinned } : d
+          ),
+        })),
+      };
+    });
     const res = await fetch(`/api/documents/${doc.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isPinned: !doc.isPinned }),
+      body: JSON.stringify({ isPinned: nextPinned }),
     });
-    if (res.ok) {
+    if (!res.ok) {
       await fetchUE();
     }
   }
 
   async function handleDeleteDoc(docId: string) {
-    if (!confirm("Supprimer définitivement ce PDF ?")) return;
+    if (!confirm("Supprimer ce fichier ?")) return;
     const res = await fetch(`/api/documents/${docId}`, {
       method: "DELETE",
     });
     if (res.ok) {
       if (activeDoc?.id === docId) setActiveDoc(null);
       await fetchUE();
+    }
+  }
+
+  async function handleOpenImageOcclusionFromDoc(doc: DocItem) {
+    try {
+      const res = await fetch(`/api/files/${doc.id}`);
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+      if (dataUrl) {
+        setCapturedQuizSeed({
+          id: `img-${Date.now()}`,
+          imageDataUrl: dataUrl,
+          title: `${ue?.code || "UE"} · ${doc.title}`,
+        });
+        setActiveTab("studio");
+      }
+    } catch {
+      // Ignore
     }
   }
 
@@ -807,15 +925,39 @@ function UEWorkspaceContent() {
   );
   const examBadge = formatExamBadge(ue.examType, ue.examDate);
 
+  const renderKindIcon = (kind: FileKind, className = "h-4 w-4 shrink-0 text-ink") => {
+    switch (kind) {
+      case "PPTX":
+        return <Presentation className={className} />;
+      case "SPREADSHEET":
+        return <Table2 className={className} />;
+      case "VIDEO":
+        return <Film className={className} />;
+      case "AUDIO":
+        return <Music className={className} />;
+      case "IMAGE":
+        return <ImageIcon className={className} />;
+      case "LEGACY_OFFICE":
+      case "OTHER":
+        return <FileIcon className={className} />;
+      default:
+        return <FileText className={className} />;
+    }
+  };
+
   const renderDocumentRow = (doc: DocItem, showCategoryBadge = false) => {
     const isActive = activeDoc?.id === doc.id;
     const canDelete = canManage || doc.authorId === session?.user?.id;
     const isNote = doc.category === "STUDENT_NOTE";
+    const kind = getFileKind(doc.fileName, doc.mimeType);
+    const formatBadge = getFileBadgeLabel(doc.fileName, doc.mimeType);
+    const unitLabel = formatPageOrUnitLabel(kind, doc.pageCount);
+    const textExtractable = isTextExtractableFile(doc.fileName, doc.mimeType);
 
     return (
       <div
         key={doc.id}
-        className={`ara-hover-lift flex flex-wrap items-center justify-between gap-3 p-4 ${
+        className={`ara-hover-lift flex flex-wrap items-center justify-between gap-3 px-4 py-3 ${
           isActive || doc.isPinned ? "bg-pinned" : "bg-card"
         }`}
       >
@@ -824,86 +966,103 @@ function UEWorkspaceContent() {
             <button
               type="button"
               onClick={() => handleToggleUpvote(doc.id)}
-              className={`flex w-12 shrink-0 flex-col items-center justify-center border py-1 font-mono text-xs transition-colors ${
+              className={`flex w-11 shrink-0 flex-col items-center justify-center border py-1 font-mono text-xs transition-colors ${
                 doc.hasUpvoted
                   ? "border-ink bg-ink text-card"
                   : "border-border bg-paper text-ink hover:border-ink"
               }`}
-              title="Voter pour cette fiche"
+              title="Voter"
             >
               <ArrowUp className="h-3 w-3" />
               <span className="text-[11px] font-bold">{doc.upvoteCount}</span>
             </button>
           ) : (
-            <FileText className="mt-1 h-4 w-4 shrink-0 text-ink" />
+            <div className="mt-0.5">{renderKindIcon(kind)}</div>
           )}
 
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="truncate text-sm font-bold text-ink">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveDoc(doc);
+                  setActivePage(1);
+                  setActiveTotalPages(doc.pageCount);
+                }}
+                className="truncate text-left text-sm font-bold text-ink hover:underline"
+              >
                 {doc.title}
-              </h3>
-              {showCategoryBadge && (
-                <span
-                  className={`px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider ${
-                    isNote
-                      ? "border border-border bg-paper text-stone"
-                      : "border border-ink bg-ink text-card"
-                  }`}
-                >
-                  {isNote ? "NOTE ÉTUDIANTE" : "COURS OFFICIEL"}
+              </button>
+              <span className="border border-border bg-paper px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-stone">
+                {formatBadge}
+              </span>
+              {showCategoryBadge && isNote && (
+                <span className="border border-border bg-paper px-1.5 py-0.5 font-mono text-[9px] uppercase text-stone">
+                  Note
                 </span>
               )}
               {doc.isPinned && (
-                <span className="bg-badge-bg px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-badge-text">
-                  VALIDÉ PAR RESP. UE
+                <span className="bg-badge-bg px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-badge-text">
+                  Validé
                 </span>
               )}
               {doc.processingStatus === "ERROR" ? (
                 <span
-                  title={
-                    doc.processingError ||
-                    "PDF scanné ou sans texte exploitable (exclu du batch IA)"
-                  }
-                  className="border border-carmine/50 bg-carmine/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-carmine"
+                  title={doc.processingError || "Erreur"}
+                  className="border border-carmine/50 bg-carmine/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-carmine"
                 >
-                  ERREUR EXTRACTION
+                  Erreur
                 </span>
               ) : (
-                !isNote && (
+                !isNote &&
+                textExtractable &&
+                doc.processingStatus !== "MEDIA" && (
                   <span
-                    className={`px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider ${
+                    className={`px-1.5 py-0.5 font-mono text-[9px] uppercase ${
                       doc.isIndexed
                         ? "bg-badge-bg text-badge-text"
                         : "border border-border bg-paper text-stone"
                     }`}
                   >
-                    {doc.isIndexed ? "RAG INDEXÉ" : "PRÊT BATCH NUIT"}
+                    {doc.isIndexed ? "IA ✓" : "En file"}
                   </span>
                 )
               )}
             </div>
-            <p className="mt-1 font-mono text-[11px] uppercase tracking-wider text-stone">
-              {isNote ? `PAR ${doc.author.name} · ` : ""}
-              {doc.fileName} · {doc.pageCount} PAGES ·{" "}
+            <p className="mt-0.5 truncate font-mono text-[10px] uppercase tracking-wider text-stone">
+              {isNote ? `${doc.author.name} · ` : ""}
+              {unitLabel ? `${unitLabel} · ` : ""}
               {formatBytes(doc.fileSize)}
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setStudioFocusDocId(doc.id);
-              setActiveTab("studio");
-            }}
-            title="Ouvrir la fiche, flashcards et quiz de ce cours dans le Studio"
-            className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
-          >
-            <Sparkles className="h-3 w-3" />
-            <span>PACK RÉVISION</span>
-          </button>
+          {textExtractable && doc.processingStatus !== "MEDIA" && (
+            <button
+              type="button"
+              onClick={() => {
+                setStudioFocusDocId(doc.id);
+                setActiveTab("studio");
+              }}
+              title="Ouvrir dans le Studio IA"
+              className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span className="hidden sm:inline">Studio</span>
+            </button>
+          )}
+          {kind === "IMAGE" && (
+            <button
+              type="button"
+              onClick={() => handleOpenImageOcclusionFromDoc(doc)}
+              title="Créer un quiz à légender"
+              className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
+            >
+              <ImagePlus className="h-3 w-3" />
+              <span className="hidden sm:inline">Quiz</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -917,18 +1076,14 @@ function UEWorkspaceContent() {
                 : "border border-ink bg-ink px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider text-card hover:bg-ink/90"
             }
           >
-            {isActive ? "OUVERT" : "LIRE PDF"}
+            {isActive ? "Ouvert" : "Ouvrir"}
           </button>
 
           {canManage && isNote && (
             <button
               type="button"
               onClick={() => handleTogglePin(doc)}
-              title={
-                doc.isPinned
-                  ? "Retirer la validation"
-                  : "Épingler / Valider par Resp. UE"
-              }
+              title={doc.isPinned ? "Retirer validation" : "Valider"}
               className={`border p-1.5 ${
                 doc.isPinned
                   ? "border-badge-text bg-badge-bg text-badge-text"
@@ -1011,9 +1166,9 @@ function UEWorkspaceContent() {
               {ch.title}
             </span>
             <span className="font-mono text-[9px] uppercase tracking-wider text-stone">
-              {node.totalDocsCount} PDF
+              {node.totalDocsCount} fichier{node.totalDocsCount > 1 ? "s" : ""}
               {node.children.length > 0
-                ? ` · ${node.children.length} SOUS-CHAP.`
+                ? ` · ${node.children.length} sous-dossier${node.children.length > 1 ? "s" : ""}`
                 : ""}
             </span>
           </button>
@@ -1134,11 +1289,12 @@ function UEWorkspaceContent() {
                   }`}
                   style={{ paddingLeft: `${26 + node.depth * 14}px` }}
                 >
-                  <FileText
-                    className={`h-3 w-3 shrink-0 ${
+                  {renderKindIcon(
+                    getFileKind(doc.fileName, doc.mimeType),
+                    `h-3 w-3 shrink-0 ${
                       isDocActive ? "text-card" : "text-stone"
-                    }`}
-                  />
+                    }`
+                  )}
                   <span className="min-w-0 flex-1 truncate text-[11px]">
                     {doc.title}
                   </span>
@@ -1147,7 +1303,7 @@ function UEWorkspaceContent() {
                       isDocActive ? "text-card/80" : "text-stone"
                     }`}
                   >
-                    {doc.category === "OFFICIAL_COURSE" ? "CM" : "NOTE"}
+                    {getFileBadgeLabel(doc.fileName, doc.mimeType)}
                   </span>
                 </button>
               );
@@ -1162,10 +1318,7 @@ function UEWorkspaceContent() {
   const renderCenterTreeNode = (node: ChapterTreeNode): React.ReactNode => {
     const ch = node.chapter;
     const isVisible = visibleChapterIds.has(ch.id);
-    const docs = ch.documents.filter(
-      (d) =>
-        !validatedOnly || d.category === "OFFICIAL_COURSE" || d.isPinned
-    );
+    const docs = ch.documents.filter(matchesDocFilters);
     const visibleChildren = node.children.filter((c) =>
       visibleChapterIds.has(c.chapter.id)
     );
@@ -1173,6 +1326,14 @@ function UEWorkspaceContent() {
     if (!isVisible && visibleChildren.length === 0) {
       return null;
     }
+
+    const isSearchingOrFiltering =
+      fileQuery.trim().length > 0 || typeFilter !== "ALL" || validatedOnly;
+    if (isSearchingOrFiltering && docs.length === 0 && visibleChildren.length === 0) {
+      return null;
+    }
+
+    const isCollapsed = collapsedCenterNodes[ch.id] ?? false;
 
     return (
       <div
@@ -1182,17 +1343,31 @@ function UEWorkspaceContent() {
         }
       >
         <div className="border border-border bg-card">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-4 py-2.5">
-            <div className="flex items-center gap-2">
-              {node.depth > 0 && (
-                <CornerDownRight className="h-3.5 w-3.5 text-stone" />
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-3.5 py-2">
+            <button
+              type="button"
+              onClick={() =>
+                setCollapsedCenterNodes((prev) => ({
+                  ...prev,
+                  [ch.id]: !isCollapsed,
+                }))
+              }
+              className="flex min-w-0 items-center gap-2 text-left"
+            >
+              {isCollapsed ? (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-stone" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-stone" />
               )}
-              <FolderOpen className="h-3.5 w-3.5 text-ink" />
-              <span className="text-sm font-bold text-ink">{ch.title}</span>
-              <span className="bg-badge-bg px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-badge-text">
-                {docs.length} FICHIER{docs.length > 1 ? "S" : ""}
+              {node.depth > 0 && (
+                <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-stone" />
+              )}
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-ink" />
+              <span className="truncate text-sm font-bold text-ink">{ch.title}</span>
+              <span className="bg-badge-bg px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-badge-text">
+                {docs.length}
               </span>
-            </div>
+            </button>
 
             <button
               type="button"
@@ -1204,24 +1379,24 @@ function UEWorkspaceContent() {
               className="inline-flex items-center gap-1 border border-border bg-card px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
             >
               <Plus className="h-3 w-3" />
-              <span>DÉPOSER ICI</span>
+              <span>Ajouter</span>
             </button>
           </div>
 
-          {docs.length === 0 ? (
-            <div className="px-4 py-3 font-mono text-[10px] uppercase tracking-wider text-stone">
-              {validatedOnly
-                ? "AUCUNE RESSOURCE VALIDÉE DANS CE CHAPITRE."
-                : "AUCUN FICHIER DÉPOSÉ DIRECTEMENT DANS CE CHAPITRE."}
-            </div>
-          ) : (
-            <div className="divide-y divide-border">
-              {docs.map((doc) => renderDocumentRow(doc, true))}
-            </div>
-          )}
+          {!isCollapsed &&
+            (docs.length > 0 ? (
+              <div className="divide-y divide-border">
+                {docs.map((doc) => renderDocumentRow(doc, true))}
+              </div>
+            ) : visibleChildren.length === 0 ? (
+              <div className="px-4 py-2.5 font-mono text-[10px] uppercase text-stone">
+                Dossier vide
+              </div>
+            ) : null)}
         </div>
 
-        {visibleChildren.map((child) => renderCenterTreeNode(child))}
+        {!isCollapsed &&
+          visibleChildren.map((child) => renderCenterTreeNode(child))}
       </div>
     );
   };
@@ -1287,7 +1462,7 @@ function UEWorkspaceContent() {
               className="inline-flex items-center gap-1.5 border border-ink bg-ink px-3.5 py-2 font-mono text-xs uppercase tracking-wider text-card hover:bg-ink/90"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span>DÉPOSER DES PDF</span>
+              <span>Importer</span>
             </button>
           )}
         </div>
@@ -1304,7 +1479,7 @@ function UEWorkspaceContent() {
             }`}
           >
             <BookOpen className="h-3.5 w-3.5" />
-            <span>COURS &amp; NOTES ({allUeDocuments.length})</span>
+            <span>Cours ({allUeDocuments.length})</span>
           </button>
 
           <button
@@ -1317,7 +1492,7 @@ function UEWorkspaceContent() {
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5" />
-            <span>DISCUSSION DE L&apos;UE</span>
+            <span>Discussion</span>
           </button>
 
           <button
@@ -1330,9 +1505,7 @@ function UEWorkspaceContent() {
             }`}
           >
             <PenTool className="h-3.5 w-3.5" />
-            <span>
-              TABLEAUX BLANCS ({integratedBoards.length} INTÉGRÉS)
-            </span>
+            <span>Tableaux ({integratedBoards.length})</span>
           </button>
 
           <button
@@ -1345,7 +1518,7 @@ function UEWorkspaceContent() {
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>STUDIO NOTEBOOK (SVG · FLASHCARDS)</span>
+            <span>Studio IA</span>
           </button>
 
           <button
@@ -1358,12 +1531,12 @@ function UEWorkspaceContent() {
             }`}
           >
             <Timer className="h-3.5 w-3.5" />
-            <span>PARTIEL BLANC (CHRONO)</span>
+            <span>Examen blanc</span>
           </button>
         </div>
       </div>
 
-      {/* TAB 1: COURS & NOTES PDF */}
+      {/* TAB 1: COURS & FICHIERS */}
       {activeTab === "courses" && (
         <div className="ara-animate-in space-y-4">
           <datalist id="ue-themes-datalist">
@@ -1373,7 +1546,10 @@ function UEWorkspaceContent() {
           </datalist>
 
           {uploadOpen && (
-            <BulkPdfUploader
+            <BulkResourceUploader
+              ueId={ue.id}
+              ueCode={ue.code}
+              ueTitle={ue.title}
               chapterGroups={themeGroups.map((grp) => ({
                 key: grp.key,
                 label: grp.label,
@@ -1394,7 +1570,7 @@ function UEWorkspaceContent() {
                   setLastUploadedDoc({
                     docTitle:
                       uploadedCount > 1
-                        ? `${uploadedCount} documents PDF (dont « ${firstDoc.title} »)`
+                        ? `${uploadedCount} fichiers (dont ${firstDoc.title})`
                         : firstDoc.title,
                     docId: firstDoc.id,
                     scheduledNightly: firstDoc.scheduledNightly,
@@ -1408,21 +1584,12 @@ function UEWorkspaceContent() {
 
           {lastUploadedDoc && (
             <div
-              className="ara-animate-in flex flex-wrap items-center justify-between gap-3 border border-forest bg-forest/10 px-4 py-3"
+              className="ara-animate-in flex flex-wrap items-center justify-between gap-3 border border-forest bg-forest/10 px-4 py-2.5"
               style={{ borderLeft: "3px solid #3B7A57" }}
             >
-              <div>
-                <p className="font-mono text-xs font-bold uppercase tracking-wider text-forest">
-                  {(lastUploadedDoc.uploadedCount || 1) > 1
-                    ? `LOT PUBLIÉ : ${lastUploadedDoc.docTitle}`
-                    : `COURS PUBLIÉ : « ${lastUploadedDoc.docTitle} »`}
-                </p>
-                <p className="mt-0.5 font-mono text-[10px] uppercase tracking-wider text-ink">
-                  {lastUploadedDoc.scheduledNightly
-                    ? "PRÊT POUR LE BATCH DE NUIT (00H–07H) : INDEXATION RAG & GÉNÉRATION IA SÉQUENTIELLES."
-                    : "DOCUMENT PRÊT DANS L'UE."}
-                </p>
-              </div>
+              <p className="font-mono text-xs font-bold uppercase tracking-wider text-forest">
+                Importé : {lastUploadedDoc.docTitle}
+              </p>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1430,10 +1597,10 @@ function UEWorkspaceContent() {
                     setStudioFocusDocId(lastUploadedDoc.docId);
                     setActiveTab("studio");
                   }}
-                  className="inline-flex items-center gap-1.5 border border-ink bg-ink px-3.5 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-card hover:bg-ink/90"
+                  className="inline-flex items-center gap-1.5 border border-ink bg-ink px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-card hover:bg-ink/90"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span>GÉNÉRER EN PUBLIC DANS LE STUDIO →</span>
+                  <Sparkles className="h-3 w-3" />
+                  <span>Studio IA →</span>
                 </button>
                 <button
                   type="button"
@@ -1536,7 +1703,7 @@ function UEWorkspaceContent() {
                                 {grp.label}
                               </span>
                               <span className="font-mono text-[9px] uppercase tracking-wider text-stone">
-                                {grp.chapterCount} CHAP · {grp.totalDocsCount} PDF
+                                {grp.chapterCount} dos. · {grp.totalDocsCount} fich.
                               </span>
                             </div>
                           </button>
@@ -1622,17 +1789,23 @@ function UEWorkspaceContent() {
               </div>
             </aside>
 
-            {/* Center: Breadcrumb + View Mode + Custom PDF Reader + Documents */}
+            {/* Center: Breadcrumb + Filters + Universal Viewer + Documents */}
             <section className="space-y-4 lg:col-span-8 xl:col-span-9">
               {activeDoc && (
                 <div className="ara-animate-in">
-                  <CustomPdfReader
-                    documentId={activeDoc.id}
+                  <UniversalDocumentViewer
+                    document={activeDoc}
                     ueId={ue.id}
-                    title={activeDoc.title}
-                    fileName={activeDoc.fileName}
                     initialPage={activePage}
-                    pageCountHint={activeDoc.pageCount}
+                    siblingDocs={filteredVisibleDocuments}
+                    onSelectDoc={(next) => {
+                      const full = allUeDocuments.find((d) => d.id === next.id);
+                      if (full) {
+                        setActiveDoc(full);
+                        setActivePage(1);
+                        setActiveTotalPages(full.pageCount);
+                      }
+                    }}
                     onPageChange={handleReaderPageChange}
                     onCreateQuizFromCapture={(imageDataUrl, pageNumber) => {
                       setCapturedQuizSeed({
@@ -1647,76 +1820,119 @@ function UEWorkspaceContent() {
                 </div>
               )}
 
-              {/* Breadcrumb & View Switcher */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border border-border bg-card px-4 py-2.5">
-                <nav
-                  aria-label="Fil d'Ariane"
-                  className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider"
-                >
-                  {activeBreadcrumb.map((crumb, idx) => {
-                    const isLast = idx === activeBreadcrumb.length - 1;
-                    return (
-                      <span key={`${crumb.target}-${idx}`} className="inline-flex items-center gap-1.5">
-                        {idx > 0 && (
-                          <ChevronRight className="h-3 w-3 text-stone" />
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => selectNode(crumb.target)}
-                          className={
-                            isLast
-                              ? "font-bold text-ink"
-                              : "text-stone hover:text-ink hover:underline"
-                          }
-                        >
-                          {crumb.label}
-                        </button>
-                      </span>
-                    );
-                  })}
-                </nav>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setValidatedOnly((prev) => !prev)}
-                    className={`inline-flex items-center gap-1 border px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
-                      validatedOnly
-                        ? "border-badge-text bg-badge-bg text-badge-text"
-                        : "border-border bg-paper text-stone hover:text-ink"
-                    }`}
+              {/* Breadcrumb, Instant Filter & View Switcher */}
+              <div className="space-y-2 border border-border bg-card px-4 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <nav
+                    aria-label="Fil d'Ariane"
+                    className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider"
                   >
-                    <CheckCircle2 className="h-3 w-3" />
-                    <span>VALIDÉES</span>
-                  </button>
+                    {activeBreadcrumb.map((crumb, idx) => {
+                      const isLast = idx === activeBreadcrumb.length - 1;
+                      return (
+                        <span key={`${crumb.target}-${idx}`} className="inline-flex items-center gap-1.5">
+                          {idx > 0 && (
+                            <ChevronRight className="h-3 w-3 text-stone" />
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => selectNode(crumb.target)}
+                            className={
+                              isLast
+                                ? "font-bold text-ink"
+                                : "text-stone hover:text-ink hover:underline"
+                            }
+                          >
+                            {crumb.label}
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </nav>
 
-                  <div className="flex border border-border bg-paper">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-stone" />
+                      <input
+                        type="text"
+                        value={fileQuery}
+                        onChange={(e) => setFileQuery(e.target.value)}
+                        placeholder="Filtrer..."
+                        className="w-36 border border-border bg-paper py-1 pl-7 pr-2 text-xs text-ink focus:border-ink focus:outline-none sm:w-44"
+                      />
+                    </div>
+
                     <button
                       type="button"
-                      onClick={() => setCourseViewMode("tree")}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
-                        courseViewMode === "tree"
-                          ? "bg-ink font-semibold text-card"
-                          : "text-stone hover:text-ink"
+                      onClick={() => setValidatedOnly((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 border px-2 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
+                        validatedOnly
+                          ? "border-badge-text bg-badge-bg text-badge-text"
+                          : "border-border bg-paper text-stone hover:text-ink"
                       }`}
                     >
-                      <FolderTree className="h-3 w-3" />
-                      <span>ARBORESCENCE</span>
+                      <CheckCircle2 className="h-3 w-3" />
+                      <span>Validées</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setCourseViewMode("category")}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
-                        courseViewMode === "category"
-                          ? "bg-ink font-semibold text-card"
-                          : "text-stone hover:text-ink"
-                      }`}
-                    >
-                      <Layers className="h-3 w-3" />
-                      <span>CATÉGORIES</span>
-                    </button>
+
+                    <div className="flex border border-border bg-paper">
+                      <button
+                        type="button"
+                        onClick={() => setCourseViewMode("tree")}
+                        className={`inline-flex items-center gap-1 px-2 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
+                          courseViewMode === "tree"
+                            ? "bg-ink font-semibold text-card"
+                            : "text-stone hover:text-ink"
+                        }`}
+                      >
+                        <FolderTree className="h-3 w-3" />
+                        <span>Dossiers</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCourseViewMode("category")}
+                        className={`inline-flex items-center gap-1 px-2 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors ${
+                          courseViewMode === "category"
+                            ? "bg-ink font-semibold text-card"
+                            : "text-stone hover:text-ink"
+                        }`}
+                      >
+                        <Layers className="h-3 w-3" />
+                        <span>Liste</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
+
+                {availableTypeFilters.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1 border-t border-border/60 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setTypeFilter("ALL")}
+                      className={`border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                        typeFilter === "ALL"
+                          ? "border-ink bg-ink text-card"
+                          : "border-border bg-paper text-stone hover:text-ink"
+                      }`}
+                    >
+                      Tout
+                    </button>
+                    {availableTypeFilters.map((f) => (
+                      <button
+                        key={f.kind}
+                        type="button"
+                        onClick={() => setTypeFilter(f.kind)}
+                        className={`border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                          typeFilter === f.kind
+                            ? "border-ink bg-ink text-card"
+                            : "border-border bg-paper text-stone hover:text-ink"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {courseViewMode === "tree" ? (
@@ -1756,9 +1972,7 @@ function UEWorkspaceContent() {
                               </h2>
                             </div>
                             <span className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                              {grp.chapterCount} CHAPITRE
-                              {grp.chapterCount > 1 ? "S" : ""} ·{" "}
-                              {grp.totalDocsCount} PDF
+                              {grp.chapterCount} dos. · {grp.totalDocsCount} fich.
                             </span>
                           </div>
 
@@ -1776,17 +1990,14 @@ function UEWorkspaceContent() {
                   <div className="border border-border bg-card">
                     <div className="flex items-center justify-between border-b border-border bg-paper px-4 py-2.5">
                       <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-                        COURS OFFICIELS ({officialDocs.length})
-                      </span>
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                        SUPPORTS MAGISTRAUX &amp; POLYCOPIÉS
+                        Cours officiels ({officialDocs.length})
                       </span>
                     </div>
 
                     {officialDocs.length === 0 ? (
                       <div className="p-6 text-center">
                         <p className="font-mono text-xs uppercase tracking-wider text-stone">
-                          AUCUN COURS OFFICIEL DANS CETTE SÉLECTION.
+                          Aucun cours officiel.
                         </p>
                       </div>
                     ) : (
@@ -1800,18 +2011,14 @@ function UEWorkspaceContent() {
                   <div className="border border-border bg-card">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-4 py-2.5">
                       <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-                        NOTES ÉTUDIANTES ({studentNotes.length})
-                      </span>
-                      <span className="font-mono text-[10px] uppercase tracking-wider text-stone">
-                        FICHES &amp; PARTAGES DE PROMO
+                        Notes étudiantes ({studentNotes.length})
                       </span>
                     </div>
 
                     {studentNotes.length === 0 ? (
                       <div className="p-6 text-center">
                         <p className="font-mono text-xs uppercase tracking-wider text-stone">
-                          AUCUNE NOTE ÉTUDIANTE{" "}
-                          {validatedOnly ? "VALIDÉE " : ""}POUR L&apos;INSTANT.
+                          Aucune note étudiante.
                         </p>
                       </div>
                     ) : (

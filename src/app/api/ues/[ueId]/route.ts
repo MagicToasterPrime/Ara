@@ -2,10 +2,14 @@ import fsp from "node:fs/promises";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
+import { deleteExtractedCourseImages } from "@/lib/course-images";
 import { normalizeClassLevel } from "@/lib/class-levels";
 import { getUeChapterHierarchyMap } from "@/lib/chapter-hierarchy";
 import { getDocumentStatusMap } from "@/lib/document-status";
-import { resolveDocumentFilePath } from "@/lib/storage";
+import {
+  invalidateStorageStatsCache,
+  resolveDocumentFilePath,
+} from "@/lib/storage";
 import { getUeMeta, setUeMeta } from "@/lib/ue-meta";
 
 export async function GET(
@@ -248,7 +252,7 @@ export async function DELETE(
           ueId: params.ueId,
         },
       },
-      select: { localPath: true },
+      select: { id: true, localPath: true },
     });
 
     await prisma.uE.delete({
@@ -262,7 +266,9 @@ export async function DELETE(
       } catch {
         // Ignore missing local files during cleanup
       }
+      await deleteExtractedCourseImages(doc.id).catch(() => null);
     }
+    invalidateStorageStatsCache();
 
     return NextResponse.json({ deleted: true });
   } catch (error) {

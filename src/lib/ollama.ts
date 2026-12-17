@@ -988,28 +988,46 @@ export async function indexDocumentPages(
   return { indexed: isIndexed, chunkCount: rawChunks.length };
 }
 
+export const VISION_MODEL_NAME_RE =
+  /(vl|llava|vision|moondream|minicpm|gemma3|bakllava|pixtral|qwen2\.5vl|qwen3-vl|llama3\.2-vision)/i;
+
+export function resolveOllamaVisionModel(health: OllamaHealth): string | null {
+  if (!health.online) return null;
+  const configuredVision = process.env.OLLAMA_VISION_MODEL?.trim();
+  if (configuredVision) {
+    const foundConfigured = health.models.find((m) =>
+      m.startsWith(configuredVision)
+    );
+    if (foundConfigured) return foundConfigured;
+  }
+
+  const primaryBase = health.configuredModel.split(":")[0];
+  if (
+    VISION_MODEL_NAME_RE.test(health.configuredModel) &&
+    (health.models.length === 0 ||
+      health.models.some(
+        (m) => m === health.configuredModel || m.startsWith(`${primaryBase}:`)
+      ))
+  ) {
+    return health.configuredModel;
+  }
+
+  return health.models.find((m) => VISION_MODEL_NAME_RE.test(m)) || null;
+}
+
 export async function describeImageWithOllama(
   imageBase64: string,
   promptContext?: string
 ): Promise<string | null> {
   return withOllamaLock(async () => {
-    const health = await checkOllamaHealth();
-    if (!health.online) return null;
-
-    const configuredVision = process.env.OLLAMA_VISION_MODEL?.trim();
-    const visionModel =
-      (configuredVision &&
-        health.models.find((m) => m.startsWith(configuredVision))) ||
-      health.models.find((m) =>
-        /(vl|llava|vision|moondream|minicpm|gemma3|bakllava)/i.test(m)
-      );
-
+    const health = await checkOllamaHealth({ useCache: true });
+    const visionModel = resolveOllamaVisionModel(health);
     if (!visionModel) {
       return null;
     }
 
     const cleanBase64 = imageBase64.replace(
-      /^data:image\/[a-zA-Z+]+;base64,/,
+      /^data:image\/[^;]+;base64,/,
       ""
     );
 
@@ -1019,7 +1037,7 @@ export async function describeImageWithOllama(
         {
           model: visionModel,
           system: `Tu es un enseignant universitaire vétérinaire qui analyse des figures et schémas de cours. ${OLLAMA_STRICT_SYSTEM_RULE}`,
-          prompt: `Analyse cette page/figure de cours universitaire en français. Décris les schémas, organes, courbes, relations fléchées et légendes visibles.${
+          prompt: `Analyse cette page/figure de cours universitaire en français. Décris les schémas, organes, espèces/races, courbes, relations fléchées et légendes visibles.${
             promptContext ? ` Contexte demandé : ${promptContext}` : ""
           }`,
           images: [cleanBase64],
@@ -1034,6 +1052,74 @@ export async function describeImageWithOllama(
       return res.data.response?.trim() || null;
     } catch (err) {
       console.warn("[Ollama] Vision analysis error:", err);
+      return null;
+    }
+  });
+}
+
+export async function callOllamaVisionJson<T>(params: {
+  imageBase64: string;
+  prompt: string;
+  system?: string;
+  format?: Record<string, unknown> | "json";
+  numPredict?: number;
+  timeoutMs?: number;
+  shouldStop?: () => boolean;
+  parseFn: (raw: string) => T | null;
+}): Promise<T | null> {
+  const timeoutMs = Math.max(
+    params.timeoutMs ?? OLLAMA_TIMEOUT_MS,
+    OLLAMA_TIMEOUT_MS
+  );
+  const schemaOrJson = params.format ?? "json";
+  const systemPrompt = params.system
+    ? `${params.system}\n${OLLAMA_STRICT_SYSTEM_RULE}`
+    : OLLAMA_STRICT_SYSTEM_RULE;
+  const cleanBase64 = params.imageBase64.replace(
+    /^data:image\/[^;]+;base64,/,
+    ""
+  );
+  if (!cleanBase64) return null;
+
+  return withOllamaLock(async () => {
+    if (params.shouldStop?.()) return null;
+    const health = await checkOllamaHealth({ useCache: true });
+    const visionModel = resolveOllamaVisionModel(health);
+    if (!visionModel) return null;
+
+    try {
+      const requestBody = {
+        model: visionModel,
+        system: systemPrompt,
+        prompt: params.prompt,
+        images: [cleanBase64],
+        format: schemaOrJson,
+        keep_alive: OLLAMA_KEEP_ALIVE,
+        stream: false,
+        options: getOllamaInferenceOptions({
+          num_predict: params.numPredict ?? 1600,
+          repeat_penalty: 1.1,
+        }),
+      };
+
+      let res = await ollamaPostJson<{ response?: string }>(
+        "/api/generate",
+        requestBody,
+        timeoutMs
+      );
+
+      if (!res.ok && res.status === 400 && typeof schemaOrJson === "object") {
+        res = await ollamaPostJson<{ response?: string }>(
+          "/api/generate",
+          { ...requestBody, format: "json" },
+          timeoutMs
+        );
+      }
+
+      if (!res.ok || !res.data?.response) return null;
+      return params.parseFn(res.data.response);
+    } catch (err) {
+      console.warn("[Ollama] Vision JSON error:", err);
       return null;
     }
   });

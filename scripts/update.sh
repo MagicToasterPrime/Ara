@@ -138,8 +138,13 @@ EOF
     sed -i 's|^OLLAMA_MODEL=.*|OLLAMA_MODEL="gemma3:12b"|' "${APP_DIR}/.env"
     log_ok "Modèle Ollama configuré sur gemma3:12b dans .env."
   fi
+  local CPU_CORES
+  CPU_CORES="$(nproc 2>/dev/null || echo 4)"
+  if [[ "${CPU_CORES}" -lt 2 ]]; then CPU_CORES=2; fi
   if ! grep -q '^OLLAMA_NUM_THREAD=' "${APP_DIR}/.env"; then
-    echo 'OLLAMA_NUM_THREAD="4"' >> "${APP_DIR}/.env"
+    echo "OLLAMA_NUM_THREAD=\"${CPU_CORES}\"" >> "${APP_DIR}/.env"
+  elif [[ "${CPU_CORES}" -gt 4 ]] && grep -qE '^OLLAMA_NUM_THREAD="?4"?$' "${APP_DIR}/.env"; then
+    sed -i "s|^OLLAMA_NUM_THREAD=.*|OLLAMA_NUM_THREAD=\"${CPU_CORES}\"|" "${APP_DIR}/.env"
   fi
   if ! grep -q '^OLLAMA_NUM_CTX=' "${APP_DIR}/.env"; then
     echo 'OLLAMA_NUM_CTX="6144"' >> "${APP_DIR}/.env"
