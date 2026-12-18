@@ -375,5 +375,29 @@ model SystemErrorLog {
   @@index([createdAt])
 }
 
+model RevisionCalendarTask {
+  id               String    @id @default(cuid())
+  userId           String
+  documentId       String
+  ueId             String
+  dateKey          String
+  passNumber       Int       @default(1)
+  estimatedMinutes Int       @default(25)
+  completed        Boolean   @default(false)
+  completedAt      DateTime?
+  createdAt        DateTime  @default(now())
+
+  @@index([userId, dateKey])
+  @@index([userId, documentId])
+}
+
+model RevisionCalendarPrefs {
+  userId                String   @id
+  dailyMinutes          Int      @default(90)
+  studyDaysJson         String   @default("[0,1,2,3,4,5,6]")
+  personalExamDatesJson String   @default("{}")
+  updatedAt             DateTime @default(now())
+}
+
 
 
