@@ -280,6 +280,15 @@ export async function GET() {
   return NextResponse.json({ documents });
 }
 
+function safeDecodeHeaderValue(raw: string | null, fallback = ""): string {
+  if (!raw) return fallback;
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return raw.trim();
+  }
+}
+
 export async function POST(req: Request) {
   const user = await getCurrentUser();
   if (!user) {
@@ -292,12 +301,14 @@ export async function POST(req: Request) {
     // Mode 1: Direct binary stream upload (zero RAM buffering, supports up to 2 GB per file)
     if (req.headers.get("x-upload-mode") === "stream") {
       const chapterId = (req.headers.get("x-chapter-id") || "").trim();
-      const rawFileName = decodeURIComponent(
-        req.headers.get("x-file-name") || "fichier"
-      ).trim();
-      const customTitle = decodeURIComponent(
-        req.headers.get("x-file-title") || ""
-      ).trim();
+      const rawFileName = safeDecodeHeaderValue(
+        req.headers.get("x-file-name"),
+        "fichier"
+      );
+      const customTitle = safeDecodeHeaderValue(
+        req.headers.get("x-file-title"),
+        ""
+      );
       const categoryRaw = (req.headers.get("x-category") || "STUDENT_NOTE").trim();
       const clientMimeType = (req.headers.get("x-mime-type") || "").trim();
       const skipWorker = req.headers.get("x-skip-worker") === "1";
@@ -599,9 +610,20 @@ export async function POST(req: Request) {
     );
   } catch (error) {
     console.error("[Documents POST] Error:", error);
-    return NextResponse.json(
-      { error: "Erreur lors de l'envoi des fichiers." },
-      { status: 500 }
-    );
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: unknown }).code || "")
+        : "";
+    let message = "Erreur lors de l'envoi des fichiers.";
+    if (code === "ENOENT") {
+      message = "Répertoire de stockage introuvable sur le serveur (ENOENT).";
+    } else if (code === "EACCES" || code === "EPERM") {
+      message = "Permissions insuffisantes sur storage/uploads (EACCES).";
+    } else if (code === "ENOSPC") {
+      message = "Espace disque serveur saturé (ENOSPC).";
+    } else if (code === "P2003") {
+      message = "Dossier cible introuvable en base de données.";
+    }
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

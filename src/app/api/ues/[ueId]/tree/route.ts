@@ -49,7 +49,7 @@ export async function POST(
 
     const rawBaseParentId = body.baseParentId?.trim() || null;
     const validBaseParentId =
-      rawBaseParentId && hierarchyMap.has(rawBaseParentId)
+      rawBaseParentId && chapters.some((c) => c.id === rawBaseParentId)
         ? rawBaseParentId
         : null;
     const inheritedTheme = validBaseParentId

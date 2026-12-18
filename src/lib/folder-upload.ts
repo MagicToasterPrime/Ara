@@ -13,6 +13,11 @@ export interface ScannedFileItem {
   kind: FileKind;
 }
 
+export interface ScanErrorItem {
+  path: string;
+  reason: string;
+}
+
 interface WebkitEntryLike {
   isFile: boolean;
   isDirectory: boolean;
@@ -66,13 +71,26 @@ async function walkEntry(
   entry: WebkitEntryLike,
   parentSegments: string[],
   out: ScannedFileItem[],
-  counters: { ignored: number }
+  counters: { ignored: number; errors: ScanErrorItem[] }
 ): Promise<void> {
   if (entry.isFile && entry.file) {
-    const file = await new Promise<File>((resolve, reject) => {
-      entry.file!(resolve, reject);
-    });
-    const fullRel = [...parentSegments, file.name].join("/");
+    let file: File;
+    try {
+      file = await new Promise<File>((resolve, reject) => {
+        entry.file!(resolve, reject);
+      });
+    } catch (err) {
+      const p = [...parentSegments, entry.name].join("/");
+      const detail =
+        err instanceof Error && err.message ? err.message : "Fichier introuvable ou illisible";
+      counters.errors.push({
+        path: p,
+        reason: `Lecture impossible (${detail})`,
+      });
+      return;
+    }
+    const cleanSegments = parentSegments.map((s) => s.trim()).filter(Boolean);
+    const fullRel = [...cleanSegments, file.name].join("/");
     if (
       isIgnoredSystemFile(file.name, fullRel) ||
       isBlockedExecutable(file.name)
@@ -80,7 +98,7 @@ async function walkEntry(
       counters.ignored += 1;
       return;
     }
-    out.push(makeScannedItem(file, parentSegments));
+    out.push(makeScannedItem(file, cleanSegments));
     return;
   }
 
@@ -89,7 +107,19 @@ async function walkEntry(
     if (isIgnoredSystemFile(dirName, dirName)) {
       return;
     }
-    const children = await readAllDirectoryEntries(entry);
+    let children: WebkitEntryLike[] = [];
+    try {
+      children = await readAllDirectoryEntries(entry);
+    } catch (err) {
+      const p = [...parentSegments, dirName].filter(Boolean).join("/");
+      const detail =
+        err instanceof Error && err.message ? err.message : "Dossier introuvable ou illisible";
+      counters.errors.push({
+        path: p || dirName || "dossier",
+        reason: `Lecture dossier impossible (${detail})`,
+      });
+      return;
+    }
     const nextSegments = dirName ? [...parentSegments, dirName] : parentSegments;
     for (const child of children) {
       await walkEntry(child, nextSegments, out, counters);
@@ -99,9 +129,13 @@ async function walkEntry(
 
 export async function extractFilesFromDataTransfer(
   dt: DataTransfer
-): Promise<{ entries: ScannedFileItem[]; ignoredCount: number }> {
+): Promise<{
+  entries: ScannedFileItem[];
+  ignoredCount: number;
+  errors: ScanErrorItem[];
+}> {
   const entries: ScannedFileItem[] = [];
-  const counters = { ignored: 0 };
+  const counters = { ignored: 0, errors: [] as ScanErrorItem[] };
 
   const items = Array.from(dt.items || []);
   const webkitEntries = items
@@ -116,10 +150,15 @@ export async function extractFilesFromDataTransfer(
     for (const entry of webkitEntries) {
       await walkEntry(entry, [], entries, counters);
     }
-    return { entries, ignoredCount: counters.ignored };
+    return {
+      entries,
+      ignoredCount: counters.ignored,
+      errors: counters.errors,
+    };
   }
 
-  return extractFilesFromFileList(dt.files);
+  const res = extractFilesFromFileList(dt.files);
+  return { ...res, errors: [] };
 }
 
 export function extractFilesFromFileList(
@@ -196,7 +235,7 @@ export interface StreamUploadResponse {
   scheduledNightly?: boolean;
 }
 
-export function uploadSingleFileWithProgress(params: {
+export async function uploadSingleFileWithProgress(params: {
   file: File;
   chapterId: string;
   category: "OFFICIAL_COURSE" | "STUDENT_NOTE";
@@ -205,6 +244,44 @@ export function uploadSingleFileWithProgress(params: {
   signal?: AbortSignal;
   onProgress: (loadedBytes: number, totalBytes: number) => void;
 }): Promise<StreamUploadResponse> {
+  if (!params.chapterId || !params.chapterId.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Dossier cible introuvable pour ce fichier.",
+    };
+  }
+
+  if (params.file.size === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Fichier vide (0 octet).",
+    };
+  }
+
+  // Verify the local File handle is actually readable before opening XHR
+  // (catches OneDrive/iCloud placeholders, moved files, Windows long paths -> NotFoundError)
+  try {
+    await params.file.slice(0, 1).arrayBuffer();
+  } catch (err) {
+    const errName = err instanceof Error ? err.name : "";
+    const errMsg = err instanceof Error ? err.message : "";
+    if (errName === "NotFoundError" || /not found/i.test(errMsg)) {
+      return {
+        ok: false,
+        status: 0,
+        error:
+          "Fichier introuvable sur votre disque (fichier OneDrive/cloud non téléchargé, déplacé ou chemin > 260 caractères).",
+      };
+    }
+    return {
+      ok: false,
+      status: 0,
+      error: `Impossible de lire le fichier local (${errName || errMsg || "accès refusé"}).`,
+    };
+  }
+
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/documents", true);
@@ -262,10 +339,18 @@ export function uploadSingleFileWithProgress(params: {
           scheduledNightly: data.scheduledNightly,
         });
       } else {
+        let fallbackError = `Erreur HTTP ${xhr.status}`;
+        if (xhr.status === 413) {
+          fallbackError = "Fichier trop volumineux (limite serveur 300 Mo).";
+        } else if (xhr.status === 404) {
+          fallbackError = "Dossier cible ou route introuvable (404).";
+        } else if (xhr.status === 502 || xhr.status === 504) {
+          fallbackError = "Timeout serveur pendant l'envoi (502/504).";
+        }
         resolve({
           ok: false,
           status: xhr.status,
-          error: data.error || `Erreur HTTP ${xhr.status}`,
+          error: data.error || fallbackError,
         });
       }
     };
@@ -274,7 +359,12 @@ export function uploadSingleFileWithProgress(params: {
       if (params.signal) {
         params.signal.removeEventListener("abort", onAbort);
       }
-      resolve({ ok: false, status: 0, error: "Erreur réseau" });
+      resolve({
+        ok: false,
+        status: 0,
+        error:
+          "Connexion interrompue ou fichier devenu inaccessible pendant l'envoi.",
+      });
     };
 
     xhr.onabort = () => {

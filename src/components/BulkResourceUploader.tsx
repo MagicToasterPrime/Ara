@@ -179,10 +179,26 @@ export function BulkResourceUploader({
     e.stopPropagation();
     setIsDragOver(false);
     if (uploading || !e.dataTransfer) return;
-    const { entries, ignoredCount } = await extractFilesFromDataTransfer(
-      e.dataTransfer
-    );
-    appendScanned(entries, ignoredCount);
+    try {
+      const { entries, ignoredCount, errors } = await extractFilesFromDataTransfer(
+        e.dataTransfer
+      );
+      appendScanned(entries, ignoredCount);
+      if (errors.length > 0) {
+        setGlobalError(
+          `${errors.length} fichier(s) illisible(s) ignoré(s) : ${errors
+            .slice(0, 3)
+            .map((er) => `${er.path} (${er.reason})`)
+            .join(" · ")}`
+        );
+      }
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error
+          ? `Erreur lecture dossier : ${err.message}`
+          : "Impossible de lire le dossier déposé."
+      );
+    }
   }
 
   async function handleStartUpload(e: React.FormEvent) {
@@ -201,10 +217,13 @@ export function BulkResourceUploader({
         (i) => i.status === "pending" || i.status === "error"
       );
 
-      const getSegments = (it: QueueItem) =>
-        stripCommonRoot && commonRoot
-          ? it.relativeFolderSegments.slice(1)
-          : it.relativeFolderSegments;
+      const getSegments = (it: QueueItem) => {
+        const base =
+          stripCommonRoot && commonRoot
+            ? it.relativeFolderSegments.slice(1)
+            : it.relativeFolderSegments;
+        return base.map((s) => s.trim()).filter(Boolean);
+      };
 
       const folderPaths = toSend
         .map(getSegments)

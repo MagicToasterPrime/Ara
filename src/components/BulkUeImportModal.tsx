@@ -81,6 +81,7 @@ export function BulkUeImportModal({
   );
 
   const [items, setItems] = useState<QueueItem[]>([]);
+  const [scanErrors, setScanErrors] = useState<Array<{ path: string; reason: string }>>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,13 +118,29 @@ export function BulkUeImportModal({
       ),
     [items]
   );
+  const failedItems = useMemo(
+    () => items.filter((i) => i.status === "error"),
+    [items]
+  );
+
   const pct =
     totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
 
   if (!isOpen) return null;
 
-  function loadScanned(scanned: ScannedFileItem[]) {
-    if (scanned.length === 0) return;
+  function loadScanned(
+    scanned: ScannedFileItem[],
+    errorsList: Array<{ path: string; reason: string }> = []
+  ) {
+    setScanErrors(errorsList);
+    if (scanned.length === 0) {
+      if (errorsList.length > 0) {
+        setError(
+          `${errorsList.length} fichier(s) illisible(s) ou introuvable(s) lors de la lecture du dossier.`
+        );
+      }
+      return;
+    }
     setError(null);
     setDoneSummary(null);
     setCreatedUeId(null);
@@ -132,7 +149,7 @@ export function BulkUeImportModal({
       ...s,
       status: s.file.size === 0 ? "error" : "pending",
       loadedBytes: 0,
-      errorMessage: s.file.size === 0 ? "Fichier vide" : undefined,
+      errorMessage: s.file.size === 0 ? "Fichier vide (0 octet)" : undefined,
     }));
     setItems(queue);
 
@@ -149,8 +166,16 @@ export function BulkUeImportModal({
     e.stopPropagation();
     setIsDragOver(false);
     if (running || !e.dataTransfer) return;
-    const { entries } = await extractFilesFromDataTransfer(e.dataTransfer);
-    loadScanned(entries);
+    try {
+      const { entries, errors } = await extractFilesFromDataTransfer(e.dataTransfer);
+      loadScanned(entries, errors);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Erreur lecture dossier : ${err.message}`
+          : "Impossible de lire le dossier déposé."
+      );
+    }
   }
 
   async function handleImport(e: React.FormEvent) {
@@ -203,10 +228,13 @@ export function BulkUeImportModal({
 
       setCreatedUeId(ueId);
 
-      const getSegments = (it: QueueItem) =>
-        mode === "NEW" && commonRoot
-          ? it.relativeFolderSegments.slice(1)
-          : it.relativeFolderSegments;
+      const getSegments = (it: QueueItem) => {
+        const base =
+          mode === "NEW" && commonRoot
+            ? it.relativeFolderSegments.slice(1)
+            : it.relativeFolderSegments;
+        return base.map((s) => s.trim()).filter(Boolean);
+      };
 
       const toSend = items.filter((i) => i.status === "pending" || i.status === "error");
       const folderPaths = toSend
@@ -249,8 +277,12 @@ export function BulkUeImportModal({
 
       setDoneSummary({ succeeded: res.succeeded, failed: res.failed });
       await onCompleted();
-    } catch {
-      setError("Erreur réseau durant l'import.");
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? `Erreur durant l'import : ${err.message}`
+          : "Erreur réseau durant l'import."
+      );
     } finally {
       setRunning(false);
       abortRef.current = null;
@@ -531,6 +563,42 @@ export function BulkUeImportModal({
                   >
                     <span className="truncate">{folder}</span>
                     <span className="shrink-0 text-stone">{count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(failedItems.length > 0 || scanErrors.length > 0) && (
+            <div className="border border-carmine/50 bg-carmine/5">
+              <div className="flex items-center justify-between border-b border-carmine/30 px-3 py-1.5 font-mono text-[10px] font-bold uppercase text-carmine">
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertCircle className="h-3.5 w-3.5" />
+                  <span>
+                    Détail des erreurs ({failedItems.length + scanErrors.length})
+                  </span>
+                </span>
+              </div>
+              <div className="max-h-44 divide-y divide-carmine/20 overflow-y-auto px-3 py-1">
+                {scanErrors.map((se, idx) => (
+                  <div key={`scan-${idx}`} className="py-1.5 font-mono text-[11px]">
+                    <div className="truncate font-semibold text-ink">{se.path}</div>
+                    <div className="text-[10px] text-carmine">{se.reason}</div>
+                  </div>
+                ))}
+                {failedItems.map((fi) => (
+                  <div key={fi.id} className="py-1.5 font-mono text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-ink">
+                        {fi.displayPath}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-stone">
+                        {formatSize(fi.file.size)}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-carmine">
+                      {fi.errorMessage || "Erreur inconnue"}
+                    </div>
                   </div>
                 ))}
               </div>
