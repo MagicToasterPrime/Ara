@@ -41,7 +41,7 @@ interface StudioDocOption {
   category: string;
 }
 
-interface StudioArtifactRow {
+export interface StudioArtifactRow {
   id: string;
   userId: string;
   ueId: string | null;
@@ -60,6 +60,8 @@ interface NotebookStudioPanelProps {
   ueCode: string;
   documents: StudioDocOption[];
   focusDocumentId?: string | null;
+  initialArtifactId?: string | null;
+  onArtifactsChanged?: () => void;
   onOpenSource?: (source: StudioSourceRef) => void;
 }
 
@@ -84,6 +86,8 @@ export function NotebookStudioPanel({
   ueCode,
   documents,
   focusDocumentId,
+  initialArtifactId,
+  onArtifactsChanged,
   onOpenSource,
 }: NotebookStudioPanelProps) {
   const { data: session } = useSession();
@@ -126,17 +130,27 @@ export function NotebookStudioPanel({
   >([]);
   const [activeArtifact, setActiveArtifact] =
     useState<StudioArtifactRow | null>(null);
+  const [artifactDocFilter, setArtifactDocFilter] = useState<"ALL" | "SELECTED">(
+    () => (focusDocumentId ? "SELECTED" : "ALL")
+  );
   const [loadingList, setLoadingList] = useState(true);
 
   useEffect(() => {
     if (focusDocumentId && textDocs.some((d) => d.id === focusDocumentId)) {
       setSelectedDocIds([focusDocumentId]);
+      setArtifactDocFilter("SELECTED");
       return;
     }
     setSelectedDocIds((prev) =>
       prev.length > 0 ? prev : textDocs.map((d) => d.id)
     );
   }, [textDocs, focusDocumentId]);
+
+  const docTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of documents) map.set(d.id, d.title);
+    return map;
+  }, [documents]);
 
   const fetchArtifacts = useCallback(async () => {
     try {
@@ -162,6 +176,10 @@ export function NotebookStudioPanel({
         setCanEditPublic(data.canEditPublic);
       }
       setActiveArtifact((prev) => {
+        if (initialArtifactId) {
+          const explicit = list.find((a) => a.id === initialArtifactId);
+          if (explicit) return explicit;
+        }
         if (focusDocumentId) {
           const match = list.find((a) => a.documentId === focusDocumentId);
           if (match) return match;
@@ -171,7 +189,7 @@ export function NotebookStudioPanel({
     } finally {
       setLoadingList(false);
     }
-  }, [ueId, focusDocumentId]);
+  }, [ueId, focusDocumentId, initialArtifactId]);
 
   useEffect(() => {
     void fetchArtifacts();
@@ -311,6 +329,7 @@ export function NotebookStudioPanel({
       }
       setActiveArtifact(data.artifact);
       await fetchArtifacts();
+      onArtifactsChanged?.();
     } finally {
       setGeneratingKind(null);
       setGeneratingActionKey(null);
@@ -327,6 +346,7 @@ export function NotebookStudioPanel({
     });
     if (res.ok) {
       await fetchArtifacts();
+      onArtifactsChanged?.();
     }
   }
 
@@ -335,6 +355,7 @@ export function NotebookStudioPanel({
     if (res.ok) {
       if (activeArtifact?.id === id) setActiveArtifact(null);
       await fetchArtifacts();
+      onArtifactsChanged?.();
     }
   }
 
@@ -379,6 +400,7 @@ export function NotebookStudioPanel({
       }
       setActiveArtifact(data.artifact);
       await fetchArtifacts();
+      onArtifactsChanged?.();
     } finally {
       setRegeneratingId(null);
       setProgressPercent(0);
@@ -493,27 +515,66 @@ export function NotebookStudioPanel({
         </div>
 
         {/* Saved Artifacts History */}
+        {(() => {
+          const filteredArtifacts =
+            artifactDocFilter === "SELECTED" && selectedDocIds.length > 0
+              ? artifacts.filter(
+                  (a) => a.documentId && selectedDocIds.includes(a.documentId)
+                )
+              : artifacts;
+
+          return (
         <div className="border border-border bg-card">
-          <div className="border-b border-border bg-paper px-4 py-2.5 font-mono text-xs font-semibold uppercase tracking-wider text-ink">
-            PRODUCTIONS ENREGISTRÉES ({artifacts.length})
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-4 py-2.5">
+            <span className="font-mono text-xs font-semibold uppercase tracking-wider text-ink">
+              PRODUCTIONS ({filteredArtifacts.length})
+            </span>
+            <div className="flex border border-border bg-card font-mono text-[9px] uppercase">
+              <button
+                type="button"
+                onClick={() => setArtifactDocFilter("ALL")}
+                className={`px-2 py-0.5 ${
+                  artifactDocFilter === "ALL"
+                    ? "bg-ink font-semibold text-card"
+                    : "text-stone hover:text-ink"
+                }`}
+              >
+                Toutes
+              </button>
+              <button
+                type="button"
+                onClick={() => setArtifactDocFilter("SELECTED")}
+                className={`px-2 py-0.5 ${
+                  artifactDocFilter === "SELECTED"
+                    ? "bg-ink font-semibold text-card"
+                    : "text-stone hover:text-ink"
+                }`}
+              >
+                Sources
+              </button>
+            </div>
           </div>
 
           {loadingList ? (
             <div className="p-4 font-mono text-xs text-stone">
               CHARGEMENT...
             </div>
-          ) : artifacts.length === 0 ? (
+          ) : filteredArtifacts.length === 0 ? (
             <div className="p-4 font-mono text-xs text-stone">
-              Aucune production pour {ueCode}. Générez un schéma .SVG, des
-              flashcards ou un quiz à droite.
+              {artifacts.length > 0
+                ? "Aucune production liée aux sources cochées."
+                : `Aucune production pour ${ueCode}. Générez à droite.`}
             </div>
           ) : (
             <div className="max-h-80 divide-y divide-border overflow-y-auto">
-              {artifacts.map((art) => {
+              {filteredArtifacts.map((art) => {
                 const isActive = activeArtifact?.id === art.id;
                 const isMine =
                   art.userId === session?.user?.id ||
                   session?.user?.globalRole === "YEAR_ADMIN";
+                const linkedTitle = art.documentId
+                  ? docTitleById.get(art.documentId)
+                  : null;
                 return (
                   <div
                     key={art.id}
@@ -535,7 +596,8 @@ export function NotebookStudioPanel({
                       <p className="mt-1 truncate text-xs font-bold text-ink">
                         {art.title}
                       </p>
-                      <p className="font-mono text-[10px] text-stone">
+                      <p className="truncate font-mono text-[10px] text-stone">
+                        {linkedTitle ? `${linkedTitle} · ` : ""}
                         PAR {art.user.name}
                       </p>
                     </button>
@@ -598,6 +660,8 @@ export function NotebookStudioPanel({
             </div>
           )}
         </div>
+          );
+        })()}
       </aside>
 
       {/* Right 8 Columns: Generator Bar + Active Viewer */}

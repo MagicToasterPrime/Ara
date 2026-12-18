@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useSession } from "next-auth/react";
@@ -15,8 +15,10 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Columns2,
   CornerDownRight,
   File as FileIcon,
+  FileCode2,
   FileText,
   Film,
   Folder,
@@ -27,9 +29,12 @@ import {
   Image as ImageIcon,
   ImagePlus,
   Layers,
+  ListChecks,
   Lock,
   MessageSquare,
   Music,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   PenTool,
   Pin,
@@ -49,7 +54,11 @@ import { BulkResourceUploader } from "@/components/BulkResourceUploader";
 import { useSpix } from "@/components/SpixContext";
 import { UniversalDocumentViewer } from "@/components/UniversalDocumentViewer";
 import { UEDiscussionPanel } from "@/components/UEDiscussionPanel";
-import { NotebookStudioPanel } from "@/components/NotebookStudioPanel";
+import {
+  NotebookStudioPanel,
+  type StudioArtifactRow,
+} from "@/components/NotebookStudioPanel";
+import { StudioArtifactViewer } from "@/components/StudioArtifactViewer";
 import { CommunityQuizSection } from "@/components/CommunityQuizSection";
 import { MockExamPanel } from "@/components/MockExamPanel";
 import { formatExamBadge, type ClassLevel } from "@/lib/class-levels";
@@ -60,6 +69,10 @@ import {
   isTextExtractableFile,
   type FileKind,
 } from "@/lib/file-types";
+import type {
+  StudioArtifactContent,
+  StudioArtifactKind,
+} from "@/lib/studio";
 
 interface DocItem {
   id: string;
@@ -146,6 +159,29 @@ interface UEDetail {
 
 type UETab = "courses" | "discussion" | "whiteboards" | "studio" | "exam";
 
+type ReaderViewMode = "DOC" | "SPLIT" | StudioArtifactKind;
+
+const AI_KIND_ORDER: Array<{
+  kind: StudioArtifactKind;
+  shortLabel: string;
+}> = [
+  { kind: "SUMMARY", shortLabel: "Fiche" },
+  { kind: "QUIZ", shortLabel: "Quiz" },
+  { kind: "FLASHCARDS", shortLabel: "Flashcards" },
+  { kind: "SVG_DIAGRAM", shortLabel: "Schéma" },
+];
+
+function parseArtifactContentSafe(
+  art: StudioArtifactRow | undefined
+): StudioArtifactContent | null {
+  if (!art) return null;
+  try {
+    return JSON.parse(art.contentJson) as StudioArtifactContent;
+  } catch {
+    return null;
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} o`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} Ko`;
@@ -201,6 +237,16 @@ function UEWorkspaceContent() {
   const [activeDoc, setActiveDoc] = useState<DocItem | null>(null);
   const [activePage, setActivePage] = useState<number>(1);
   const [activeTotalPages, setActiveTotalPages] = useState<number>(1);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [readerViewMode, setReaderViewMode] = useState<ReaderViewMode>("DOC");
+  const [splitArtifactKind, setSplitArtifactKind] =
+    useState<StudioArtifactKind>("SUMMARY");
+  const readerTopRef = useRef<HTMLDivElement | null>(null);
+
+  const [ueArtifacts, setUeArtifacts] = useState<StudioArtifactRow[]>([]);
+  const [canEditPublicArtifacts, setCanEditPublicArtifacts] = useState(false);
+  const [studioArtifactId, setStudioArtifactId] = useState<string | null>(null);
+
   const [capturedQuizSeed, setCapturedQuizSeed] = useState<{
     id: string;
     imageDataUrl: string;
@@ -267,9 +313,61 @@ function UEWorkspaceContent() {
     }
   }, [ueId]);
 
+  const fetchUeArtifacts = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/studio?ueId=${encodeURIComponent(ueId)}`,
+        { cache: "no-store" }
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        artifacts?: StudioArtifactRow[];
+        canEditPublic?: boolean;
+      };
+      setUeArtifacts(data.artifacts || []);
+      if (typeof data.canEditPublic === "boolean") {
+        setCanEditPublicArtifacts(data.canEditPublic);
+      }
+    } catch {
+      // Non-critical background metadata fetch
+    }
+  }, [ueId]);
+
   useEffect(() => {
     void fetchUE();
-  }, [fetchUE]);
+    void fetchUeArtifacts();
+  }, [fetchUE, fetchUeArtifacts]);
+
+  const openDocument = useCallback(
+    (
+      doc: DocItem,
+      opts?: { page?: number; mode?: ReaderViewMode }
+    ) => {
+      setActiveTab("courses");
+      setActiveDoc(doc);
+      setActivePage(opts?.page && opts.page > 0 ? opts.page : 1);
+      setActiveTotalPages(doc.pageCount);
+      const nextMode = opts?.mode || "DOC";
+      setReaderViewMode(nextMode);
+      if (
+        nextMode === "SUMMARY" ||
+        nextMode === "QUIZ" ||
+        nextMode === "FLASHCARDS" ||
+        nextMode === "SVG_DIAGRAM"
+      ) {
+        setSplitArtifactKind(nextMode);
+      }
+      if (typeof window !== "undefined") {
+        window.requestAnimationFrame(() => {
+          readerTopRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        });
+      }
+    },
+    []
+  );
 
   // Open doc from URL query params (?doc=...&page=...)
   useEffect(() => {
@@ -277,16 +375,14 @@ function UEWorkspaceContent() {
     const allDocs = ue.chapters.flatMap((c) => c.documents);
     const match = allDocs.find((d) => d.id === initialDocParam);
     if (match) {
-      setActiveTab("courses");
-      setActiveDoc(match);
-      setActivePage(
-        Number.isFinite(initialPageParam) && initialPageParam > 0
-          ? initialPageParam
-          : 1
-      );
-      setActiveTotalPages(match.pageCount);
+      openDocument(match, {
+        page:
+          Number.isFinite(initialPageParam) && initialPageParam > 0
+            ? initialPageParam
+            : 1,
+      });
     }
-  }, [ue, initialDocParam, initialPageParam]);
+  }, [ue, initialDocParam, initialPageParam, openDocument]);
 
   // Synchronize Spix Context automatically with UE or active PDF + page
   useEffect(() => {
@@ -330,17 +426,14 @@ function UEWorkspaceContent() {
       const allDocs = ue.chapters.flatMap((c) => c.documents);
       const found = allDocs.find((d) => d.id === docId);
       if (!found) return false;
-      setActiveTab("courses");
-      setActiveDoc(found);
-      setActivePage(pageNum);
-      setActiveTotalPages(found.pageCount);
+      openDocument(found, { page: pageNum, mode: "DOC" });
       return true;
     });
 
     return () => {
       registerDocNavigator(null);
     };
-  }, [ue, registerDocNavigator]);
+  }, [ue, registerDocNavigator, openDocument]);
 
   const handleReaderPageChange = useCallback(
     (page: number, total: number) => {
@@ -354,6 +447,59 @@ function UEWorkspaceContent() {
     if (!ue) return [];
     return ue.chapters.flatMap((c) => c.documents);
   }, [ue]);
+
+  const artifactsByDocId = useMemo(() => {
+    const map = new Map<
+      string,
+      Partial<Record<StudioArtifactKind, StudioArtifactRow>>
+    >();
+
+    const assign = (
+      docId: string,
+      art: StudioArtifactRow,
+      preferDirect: boolean
+    ) => {
+      const existingMap = map.get(docId) || {};
+      const current = existingMap[art.kind];
+      if (!current) {
+        existingMap[art.kind] = art;
+        map.set(docId, existingMap);
+        return;
+      }
+      if (preferDirect && !current.documentId) {
+        existingMap[art.kind] = art;
+        map.set(docId, existingMap);
+      } else if (!current.isPublic && art.isPublic && (preferDirect || !current.documentId)) {
+        existingMap[art.kind] = art;
+        map.set(docId, existingMap);
+      }
+    };
+
+    for (const art of ueArtifacts) {
+      if (art.documentId) {
+        assign(art.documentId, art, true);
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(art.contentJson) as {
+          sources?: Array<{ documentId?: string }>;
+        };
+        if (Array.isArray(parsed.sources)) {
+          const seen = new Set<string>();
+          for (const s of parsed.sources) {
+            if (s?.documentId && !seen.has(s.documentId)) {
+              seen.add(s.documentId);
+              assign(s.documentId, art, false);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed source metadata
+      }
+    }
+
+    return map;
+  }, [ueArtifacts]);
 
   const {
     themeGroups,
@@ -636,6 +782,7 @@ function UEWorkspaceContent() {
   );
 
   function selectNode(nodeId: string) {
+    setActiveDoc(null);
     setSelectedChapterId(nodeId);
     if (nodeId !== "ALL" && !nodeId.startsWith("THEME:")) {
       setUploadChapterId(nodeId);
@@ -953,6 +1100,8 @@ function UEWorkspaceContent() {
     const formatBadge = getFileBadgeLabel(doc.fileName, doc.mimeType);
     const unitLabel = formatPageOrUnitLabel(kind, doc.pageCount);
     const textExtractable = isTextExtractableFile(doc.fileName, doc.mimeType);
+    const docArtifacts = artifactsByDocId.get(doc.id);
+    const availableKinds = AI_KIND_ORDER.filter((k) => Boolean(docArtifacts?.[k.kind]));
 
     return (
       <div
@@ -984,11 +1133,7 @@ function UEWorkspaceContent() {
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => {
-                  setActiveDoc(doc);
-                  setActivePage(1);
-                  setActiveTotalPages(doc.pageCount);
-                }}
+                onClick={() => openDocument(doc)}
                 className="truncate text-left text-sm font-bold text-ink hover:underline"
               >
                 {doc.title}
@@ -1034,22 +1179,41 @@ function UEWorkspaceContent() {
               {unitLabel ? `${unitLabel} · ` : ""}
               {formatBytes(doc.fileSize)}
             </p>
+            {availableKinds.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                {availableKinds.map((ak) => (
+                  <button
+                    key={ak.kind}
+                    type="button"
+                    onClick={() => openDocument(doc, { mode: ak.kind })}
+                    className="inline-flex items-center gap-1 border border-forest/40 bg-forest/10 px-2 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-forest transition-colors hover:bg-forest hover:text-card"
+                    title={`Ouvrir ${ak.shortLabel} de ce cours`}
+                  >
+                    <Sparkles className="h-2.5 w-2.5" />
+                    <span>{ak.shortLabel}</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-1.5">
-          {textExtractable && doc.processingStatus !== "MEDIA" && (
+          {(textExtractable || kind === "IMAGE") && (
             <button
               type="button"
               onClick={() => {
                 setStudioFocusDocId(doc.id);
+                setStudioArtifactId(null);
                 setActiveTab("studio");
               }}
-              title="Ouvrir dans le Studio IA"
+              title="Générer / gérer les contenus IA de ce cours"
               className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
             >
               <Sparkles className="h-3 w-3" />
-              <span className="hidden sm:inline">Studio</span>
+              <span className="hidden sm:inline">
+                {availableKinds.length > 0 ? "+ IA" : "Studio"}
+              </span>
             </button>
           )}
           {kind === "IMAGE" && (
@@ -1065,11 +1229,7 @@ function UEWorkspaceContent() {
           )}
           <button
             type="button"
-            onClick={() => {
-              setActiveDoc(doc);
-              setActivePage(1);
-              setActiveTotalPages(doc.pageCount);
-            }}
+            onClick={() => openDocument(doc)}
             className={
               isNote
                 ? "border border-border bg-paper px-3 py-1.5 font-mono text-[11px] uppercase tracking-wider text-ink hover:border-ink hover:bg-card"
@@ -1273,15 +1433,13 @@ function UEWorkspaceContent() {
           <div className="ara-tree-collapse">
             {ch.documents.map((doc) => {
               const isDocActive = activeDoc?.id === doc.id;
+              const aiMap = artifactsByDocId.get(doc.id);
+              const aiCount = aiMap ? Object.keys(aiMap).length : 0;
               return (
                 <button
                   key={doc.id}
                   type="button"
-                  onClick={() => {
-                    setActiveDoc(doc);
-                    setActivePage(1);
-                    setActiveTotalPages(doc.pageCount);
-                  }}
+                  onClick={() => openDocument(doc)}
                   className={`flex w-full items-center gap-1.5 border-t border-border/40 py-1.5 pr-3 text-left transition-colors ${
                     isDocActive
                       ? "bg-ink text-card"
@@ -1298,6 +1456,16 @@ function UEWorkspaceContent() {
                   <span className="min-w-0 flex-1 truncate text-[11px]">
                     {doc.title}
                   </span>
+                  {aiCount > 0 && (
+                    <span
+                      className={`shrink-0 font-mono text-[9px] font-bold ${
+                        isDocActive ? "text-amber" : "text-forest"
+                      }`}
+                      title={`${aiCount} contenu(x) IA disponible(s)`}
+                    >
+                      ✦{aiCount}
+                    </span>
+                  )}
                   <span
                     className={`shrink-0 font-mono text-[9px] uppercase ${
                       isDocActive ? "text-card/80" : "text-stone"
@@ -1615,7 +1783,8 @@ function UEWorkspaceContent() {
           )}
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            {/* Left: Hierarchical Tree (Thème ▸ Chapitre ▸ Sous-chapitre ▸ Fichiers) */}
+            {/* Left: Hierarchical Tree (collapsible when a document is open) */}
+            {(!activeDoc || sidebarOpen) && (
             <aside className="space-y-4 lg:col-span-4 xl:col-span-3">
               <div className="border border-border bg-card">
                 <div className="flex items-center justify-between gap-2 border-b border-border bg-paper px-3.5 py-2.5">
@@ -1788,38 +1957,312 @@ function UEWorkspaceContent() {
                 )}
               </div>
             </aside>
+            )}
 
-            {/* Center: Breadcrumb + Filters + Universal Viewer + Documents */}
-            <section className="space-y-4 lg:col-span-8 xl:col-span-9">
-              {activeDoc && (
-                <div className="ara-animate-in">
-                  <UniversalDocumentViewer
-                    document={activeDoc}
-                    ueId={ue.id}
-                    initialPage={activePage}
-                    siblingDocs={filteredVisibleDocuments}
-                    onSelectDoc={(next) => {
-                      const full = allUeDocuments.find((d) => d.id === next.id);
-                      if (full) {
-                        setActiveDoc(full);
-                        setActivePage(1);
-                        setActiveTotalPages(full.pageCount);
-                      }
-                    }}
-                    onPageChange={handleReaderPageChange}
-                    onCreateQuizFromCapture={(imageDataUrl, pageNumber) => {
-                      setCapturedQuizSeed({
-                        id: `cap-${Date.now()}`,
-                        imageDataUrl,
-                        title: `${ue.code} · Schéma P.${pageNumber} (${activeDoc.title})`,
-                      });
+            {/* Main Area: Dedicated Course Workspace when activeDoc is open, else Directory Explorer */}
+            <section
+              className={`space-y-4 ${
+                activeDoc && !sidebarOpen
+                  ? "lg:col-span-12"
+                  : "lg:col-span-8 xl:col-span-9"
+              }`}
+            >
+              {activeDoc ? (
+                (() => {
+                  const activeAiMap = artifactsByDocId.get(activeDoc.id);
+                  const availableForActive = AI_KIND_ORDER.filter((k) =>
+                    Boolean(activeAiMap?.[k.kind])
+                  );
+                  const selectedInlineKind: StudioArtifactKind | null =
+                    readerViewMode === "SUMMARY" ||
+                    readerViewMode === "QUIZ" ||
+                    readerViewMode === "FLASHCARDS" ||
+                    readerViewMode === "SVG_DIAGRAM"
+                      ? readerViewMode
+                      : readerViewMode === "SPLIT"
+                      ? activeAiMap?.[splitArtifactKind]
+                        ? splitArtifactKind
+                        : availableForActive[0]?.kind || null
+                      : null;
+
+                  const inlineArtifact = selectedInlineKind
+                    ? activeAiMap?.[selectedInlineKind]
+                    : undefined;
+                  const inlineParsed = parseArtifactContentSafe(inlineArtifact);
+                  const isDocExtractableOrImage =
+                    isTextExtractableFile(activeDoc.fileName, activeDoc.mimeType) ||
+                    getFileKind(activeDoc.fileName, activeDoc.mimeType) === "IMAGE";
+
+                  const handleInlineArtifactClick = (kind: StudioArtifactKind) => {
+                    if (activeAiMap?.[kind]) {
+                      setSplitArtifactKind(kind);
+                      setReaderViewMode(kind);
+                    } else {
+                      setStudioFocusDocId(activeDoc.id);
+                      setStudioArtifactId(null);
                       setActiveTab("studio");
-                    }}
-                    onClose={() => setActiveDoc(null)}
-                  />
-                </div>
-              )}
+                    }
+                  };
 
+                  return (
+                    <div ref={readerTopRef} className="ara-animate-in space-y-3">
+                      {/* Course Workspace Top Bar: Back + Tree toggle + Direct AI tabs */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 border border-border bg-card px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setActiveDoc(null)}
+                            className="inline-flex items-center gap-1.5 border border-ink bg-paper px-2.5 py-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-ink hover:bg-pinned"
+                          >
+                            <ArrowLeft className="h-3.5 w-3.5" />
+                            <span>Tous les cours</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setSidebarOpen((p) => !p)}
+                            title={
+                              sidebarOpen
+                                ? "Masquer l'arborescence (pleine largeur)"
+                                : "Afficher l'arborescence"
+                            }
+                            className="inline-flex items-center gap-1 border border-border bg-paper px-2 py-1.5 font-mono text-[10px] uppercase text-stone hover:border-ink hover:text-ink"
+                          >
+                            {sidebarOpen ? (
+                              <PanelLeftClose className="h-3.5 w-3.5" />
+                            ) : (
+                              <PanelLeftOpen className="h-3.5 w-3.5" />
+                            )}
+                            <span className="hidden sm:inline">Dossiers</span>
+                          </button>
+                        </div>
+
+                        {/* Direct switch between Document / Fiche / Quiz / Flashcards / Schéma / Split */}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setReaderViewMode("DOC")}
+                            className={`inline-flex items-center gap-1 border px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider ${
+                              readerViewMode === "DOC"
+                                ? "border-ink bg-ink font-semibold text-card"
+                                : "border-border bg-paper text-ink hover:border-ink"
+                            }`}
+                          >
+                            <FileText className="h-3 w-3" />
+                            <span>Document</span>
+                          </button>
+
+                          {AI_KIND_ORDER.map((ak) => {
+                            const exists = Boolean(activeAiMap?.[ak.kind]);
+                            if (!exists && !isDocExtractableOrImage) return null;
+                            const isSelected = readerViewMode === ak.kind;
+                            const IconComp =
+                              ak.kind === "SUMMARY"
+                                ? BookOpen
+                                : ak.kind === "QUIZ"
+                                ? ListChecks
+                                : ak.kind === "FLASHCARDS"
+                                ? Layers
+                                : FileCode2;
+                            return (
+                              <button
+                                key={ak.kind}
+                                type="button"
+                                onClick={() => handleInlineArtifactClick(ak.kind)}
+                                title={
+                                  exists
+                                    ? `Afficher ${ak.shortLabel}`
+                                    : `Générer ${ak.shortLabel} dans Studio IA`
+                                }
+                                className={`inline-flex items-center gap-1 border px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider transition-colors ${
+                                  isSelected
+                                    ? "border-ink bg-ink font-semibold text-card"
+                                    : exists
+                                    ? "border-forest/50 bg-forest/10 font-semibold text-forest hover:bg-forest hover:text-card"
+                                    : "border-border bg-paper text-stone hover:border-ink hover:text-ink"
+                                }`}
+                              >
+                                <IconComp className="h-3 w-3" />
+                                <span>{ak.shortLabel}</span>
+                                {!exists && <span className="text-[9px]">+</span>}
+                              </button>
+                            );
+                          })}
+
+                          {availableForActive.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReaderViewMode(
+                                  readerViewMode === "SPLIT" ? "DOC" : "SPLIT"
+                                )
+                              }
+                              title="Afficher le cours et l'IA côte à côte"
+                              className={`hidden xl:inline-flex items-center gap-1 border px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider ${
+                                readerViewMode === "SPLIT"
+                                  ? "border-ink bg-ink font-semibold text-card"
+                                  : "border-border bg-paper text-ink hover:border-ink"
+                              }`}
+                            >
+                              <Columns2 className="h-3 w-3" />
+                              <span>Côte à côte</span>
+                            </button>
+                          )}
+
+                          {isDocExtractableOrImage && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setStudioFocusDocId(activeDoc.id);
+                                setStudioArtifactId(inlineArtifact?.id || null);
+                                setActiveTab("studio");
+                              }}
+                              title="Ouvrir dans Studio IA pour générer ou personnaliser"
+                              className="inline-flex items-center gap-1 border border-border bg-paper px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink hover:bg-pinned"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              <span>Studio</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Workspace Body */}
+                      {readerViewMode === "SPLIT" && inlineArtifact && inlineParsed ? (
+                        <div className="grid grid-cols-1 gap-3 xl:grid-cols-12">
+                          <div className="xl:col-span-7">
+                            <UniversalDocumentViewer
+                              document={activeDoc}
+                              ueId={ue.id}
+                              initialPage={activePage}
+                              siblingDocs={filteredVisibleDocuments}
+                              onSelectDoc={(next) => {
+                                const full = allUeDocuments.find(
+                                  (d) => d.id === next.id
+                                );
+                                if (full) openDocument(full, { mode: "SPLIT" });
+                              }}
+                              onPageChange={handleReaderPageChange}
+                              onCreateQuizFromCapture={(imageDataUrl, pageNumber) => {
+                                setCapturedQuizSeed({
+                                  id: `cap-${Date.now()}`,
+                                  imageDataUrl,
+                                  title: `${ue.code} · Schéma P.${pageNumber} (${activeDoc.title})`,
+                                });
+                                setActiveTab("studio");
+                              }}
+                              onClose={() => setActiveDoc(null)}
+                            />
+                          </div>
+
+                          <div className="space-y-2 xl:col-span-5">
+                            {availableForActive.length > 1 && (
+                              <div className="flex flex-wrap gap-1 border border-border bg-paper p-1.5">
+                                {availableForActive.map((ak) => (
+                                  <button
+                                    key={ak.kind}
+                                    type="button"
+                                    onClick={() => setSplitArtifactKind(ak.kind)}
+                                    className={`border px-2 py-1 font-mono text-[10px] uppercase ${
+                                      selectedInlineKind === ak.kind
+                                        ? "border-ink bg-ink font-semibold text-card"
+                                        : "border-border bg-card text-ink hover:bg-pinned"
+                                    }`}
+                                  >
+                                    {ak.shortLabel}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            <StudioArtifactViewer
+                              key={inlineArtifact.id}
+                              artifactId={inlineArtifact.id}
+                              ueId={ue.id}
+                              ueCode={ue.code}
+                              documentId={inlineArtifact.documentId}
+                              title={inlineArtifact.title}
+                              content={inlineParsed}
+                              compact
+                              canEdit={Boolean(
+                                canEditPublicArtifacts ||
+                                  inlineArtifact.userId === session?.user?.id ||
+                                  session?.user?.globalRole === "YEAR_ADMIN"
+                              )}
+                              onArtifactUpdated={() => void fetchUeArtifacts()}
+                              onOpenSource={(src) => {
+                                const found = allUeDocuments.find(
+                                  (d) => d.id === src.documentId
+                                );
+                                if (found) {
+                                  if (found.id === activeDoc.id) {
+                                    setActivePage(src.pageNumber);
+                                  } else {
+                                    openDocument(found, {
+                                      page: src.pageNumber,
+                                      mode: "SPLIT",
+                                    });
+                                  }
+                                }
+                              }}
+                            />
+                          </div>
+                        </div>
+                      ) : readerViewMode !== "DOC" && inlineArtifact && inlineParsed ? (
+                        <StudioArtifactViewer
+                          key={inlineArtifact.id}
+                          artifactId={inlineArtifact.id}
+                          ueId={ue.id}
+                          ueCode={ue.code}
+                          documentId={inlineArtifact.documentId}
+                          title={inlineArtifact.title}
+                          content={inlineParsed}
+                          canEdit={Boolean(
+                            canEditPublicArtifacts ||
+                              inlineArtifact.userId === session?.user?.id ||
+                              session?.user?.globalRole === "YEAR_ADMIN"
+                          )}
+                          onArtifactUpdated={() => void fetchUeArtifacts()}
+                          onOpenSource={(src) => {
+                            const found = allUeDocuments.find(
+                              (d) => d.id === src.documentId
+                            );
+                            if (found) {
+                              openDocument(found, {
+                                page: src.pageNumber,
+                                mode: "DOC",
+                              });
+                            }
+                          }}
+                        />
+                      ) : (
+                        <UniversalDocumentViewer
+                          document={activeDoc}
+                          ueId={ue.id}
+                          initialPage={activePage}
+                          siblingDocs={filteredVisibleDocuments}
+                          onSelectDoc={(next) => {
+                            const full = allUeDocuments.find(
+                              (d) => d.id === next.id
+                            );
+                            if (full) openDocument(full);
+                          }}
+                          onPageChange={handleReaderPageChange}
+                          onCreateQuizFromCapture={(imageDataUrl, pageNumber) => {
+                            setCapturedQuizSeed({
+                              id: `cap-${Date.now()}`,
+                              imageDataUrl,
+                              title: `${ue.code} · Schéma P.${pageNumber} (${activeDoc.title})`,
+                            });
+                            setActiveTab("studio");
+                          }}
+                          onClose={() => setActiveDoc(null)}
+                        />
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <>
               {/* Breadcrumb, Instant Filter & View Switcher */}
               <div className="space-y-2 border border-border bg-card px-4 py-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2029,6 +2472,8 @@ function UEWorkspaceContent() {
                   </div>
                 </div>
               )}
+                </>
+              )}
             </section>
           </div>
         </div>
@@ -2045,12 +2490,7 @@ function UEWorkspaceContent() {
           whiteboards={ue.whiteboards}
           onOpenDocument={(docId) => {
             const found = allUeDocuments.find((d) => d.id === docId);
-            if (found) {
-              setActiveTab("courses");
-              setActiveDoc(found);
-              setActivePage(1);
-              setActiveTotalPages(found.pageCount);
-            }
+            if (found) openDocument(found);
           }}
         />
       )}
@@ -2335,14 +2775,11 @@ function UEWorkspaceContent() {
             ueCode={ue.code}
             documents={allUeDocuments}
             focusDocumentId={studioFocusDocId}
+            initialArtifactId={studioArtifactId}
+            onArtifactsChanged={() => void fetchUeArtifacts()}
             onOpenSource={(src) => {
               const found = allUeDocuments.find((d) => d.id === src.documentId);
-              if (found) {
-                setActiveTab("courses");
-                setActiveDoc(found);
-                setActivePage(src.pageNumber);
-                setActiveTotalPages(found.pageCount);
-              }
+              if (found) openDocument(found, { page: src.pageNumber, mode: "DOC" });
             }}
           />
 
@@ -2367,12 +2804,7 @@ function UEWorkspaceContent() {
           hasDocuments={allUeDocuments.length > 0}
           onOpenDocumentPage={(docId, pageNum) => {
             const found = allUeDocuments.find((d) => d.id === docId);
-            if (found) {
-              setActiveTab("courses");
-              setActiveDoc(found);
-              setActivePage(pageNum);
-              setActiveTotalPages(found.pageCount);
-            }
+            if (found) openDocument(found, { page: pageNum, mode: "DOC" });
           }}
         />
       )}
