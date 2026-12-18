@@ -7,6 +7,7 @@ import { useSession } from "next-auth/react";
 import {
   Award,
   Brain,
+  CalendarDays,
   Check,
   CheckCircle2,
   FileText,
@@ -27,6 +28,7 @@ import {
   InteractiveOcclusionPlayer,
   QuestionVisualFigure,
 } from "@/components/InteractiveOcclusionPlayer";
+import { RevisionCalendarPanel } from "@/components/RevisionCalendarPanel";
 import { useSpix } from "@/components/SpixContext";
 import type { UserFlashcardSrsSummary } from "@/lib/flashcard-srs";
 import { isRevisionQuestionCorrect } from "@/lib/question-grading";
@@ -185,6 +187,16 @@ export default function RevisionsPage() {
     {}
   );
   const [reportBusy, setReportBusy] = useState(false);
+  const [activeTab, setActiveTab] = useState<"DAILY" | "CALENDAR">("DAILY");
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("tab") === "calendar") {
+        setActiveTab("CALENDAR");
+      }
+    }
+  }, []);
 
   useEffect(() => {
     setPageContext({ mode: "GLOBAL" });
@@ -427,6 +439,39 @@ export default function RevisionsPage() {
               </span>
             ))}
         </div>
+
+        {/* Navigation Tabs: Quiz/SRS vs Calendrier d'examens */}
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab("DAILY")}
+            className={`inline-flex items-center gap-2 border px-4 py-2 font-mono text-xs uppercase tracking-wider transition-colors ${
+              activeTab === "DAILY"
+                ? "border-ink bg-ink font-semibold text-card"
+                : "border-border bg-card text-ink hover:bg-paper"
+            }`}
+          >
+            <Flame className="h-3.5 w-3.5" />
+            <span>Quiz &amp; Flashcards</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("CALENDAR")}
+            className={`inline-flex items-center gap-2 border px-4 py-2 font-mono text-xs uppercase tracking-wider transition-colors ${
+              activeTab === "CALENDAR"
+                ? "border-ink bg-ink font-semibold text-card"
+                : "border-border bg-card text-ink hover:bg-paper"
+            }`}
+          >
+            <CalendarDays className="h-3.5 w-3.5" />
+            <span>Calendrier de révision</span>
+          </button>
+        </div>
+
+        {activeTab === "CALENDAR" ? (
+          <RevisionCalendarPanel />
+        ) : (
+          <>
 
         {error && (
           <div className="border border-carmine/40 bg-carmine/10 px-4 py-2.5 font-mono text-xs text-carmine">
@@ -1932,6 +1977,8 @@ export default function RevisionsPage() {
         <section className="border-t border-border pt-6">
           <CommunityQuizSection />
         </section>
+          </>
+        )}
       </div>
     </AppShell>
   );

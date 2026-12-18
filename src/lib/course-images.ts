@@ -16,6 +16,7 @@ const execFileAsync = promisify(execFile);
 
 const MAX_EXTRACT_SOURCE_BYTES = 150 * 1024 * 1024;
 const MAX_IMAGES_PER_DOC = 36;
+const MANIFEST_VERSION = 2;
 
 export interface OverlayTextBox {
   text: string;
@@ -72,6 +73,15 @@ const SCHEMA_HINT_RE =
 
 const CAPTION_LINE_RE =
   /^(?:fig(?:ure)?\.?|sch[eé]ma|planche|coupe|diagramme|tableau|photo(?:graphie)?)\s*[\d.:a-zA-Z-]*/i;
+
+const DECORATIVE_MEDIA_NAME_RE =
+  /(?:logo|watermark|filigrane|banner|bandeau|footer|header|pied|entete|background|wallpaper|master|theme|inrae|inra\b|cnrs|inserm|cirad|anses|vetagro|oniris|enva|envt|envl|universit|ministere|republique|marianne|copyright|creative.?commons)/i;
+
+const COVER_OR_INSTITUTION_SLIDE_RE =
+  /^(?:plan|sommaire|merci|questions?\s*\??|bibliographie|r[eé]f[eé]rences|remerciements?|cr[eé]dits|table\s+des\s+mati[eè]res|objectifs?\s+p[eé]dagogiques)$/i;
+
+const INSTITUTION_MENTION_RE =
+  /\b(?:inrae?|cnrs|inserm|cirad|anses|vetagro|oniris|enva|envt|envl|r[eé]publique\s+fran[cç]aise|minist[eè]re\s+de|umr\s*\d*|unit[eé]\s+mixte)\b/i;
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -181,6 +191,189 @@ function unfilterPngScanlines(
     }
   }
   return out;
+}
+
+function decodePngPixelsForAnalysis(
+  buf: Buffer
+): { width: number; height: number; colorType: number; pixels: Buffer } | null {
+  if (
+    buf.length < 33 ||
+    buf[0] !== 0x89 ||
+    buf[1] !== 0x50 ||
+    buf[2] !== 0x4e ||
+    buf[3] !== 0x47
+  ) {
+    return null;
+  }
+
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 8;
+  let colorType = 2;
+  let interlace = 0;
+  const idatChunks: Buffer[] = [];
+
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString("ascii");
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > buf.length) break;
+
+    if (type === "IHDR" && len >= 13) {
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      bitDepth = buf[dataStart + 8];
+      colorType = buf[dataStart + 9];
+      interlace = buf[dataStart + 12];
+    } else if (type === "IDAT") {
+      idatChunks.push(buf.subarray(dataStart, dataEnd));
+    } else if (type === "IEND") {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    width * height > 24_000_000 ||
+    bitDepth !== 8 ||
+    interlace !== 0 ||
+    idatChunks.length === 0
+  ) {
+    return null;
+  }
+
+  const channels =
+    colorType === 0
+      ? 1
+      : colorType === 2
+      ? 3
+      : colorType === 4
+      ? 2
+      : colorType === 6
+      ? 4
+      : 0;
+  if (channels === 0) return null;
+
+  try {
+    const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+    const pixels = unfilterPngScanlines(inflated, width, height, channels);
+    if (!pixels) return null;
+    return { width, height, colorType, pixels };
+  } catch {
+    return null;
+  }
+}
+
+export function analyzeImageVisualQuality(
+  buf: Buffer,
+  dims: { width: number; height: number; mimeType: string }
+): { usable: boolean; reason?: string } {
+  const pixelArea = dims.width * dims.height;
+  if (pixelArea <= 0) return { usable: false, reason: "dimensions nulles" };
+
+  if (dims.mimeType === "image/png") {
+    const decoded = decodePngPixelsForAnalysis(buf);
+    if (decoded) {
+      const { width, height, colorType, pixels } = decoded;
+      const channels =
+        colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : 4;
+
+      const sampleAt = (px: number, py: number) => {
+        const idx = (py * width + px) * channels;
+        if (channels === 1) {
+          const v = pixels[idx];
+          return { r: v, g: v, b: v, a: 255 };
+        }
+        if (channels === 2) {
+          const v = pixels[idx];
+          return { r: v, g: v, b: v, a: pixels[idx + 1] };
+        }
+        if (channels === 3) {
+          return {
+            r: pixels[idx],
+            g: pixels[idx + 1],
+            b: pixels[idx + 2],
+            a: 255,
+          };
+        }
+        return {
+          r: pixels[idx],
+          g: pixels[idx + 1],
+          b: pixels[idx + 2],
+          a: pixels[idx + 3],
+        };
+      };
+
+      const corner = sampleAt(0, 0);
+      const stepX = Math.max(1, Math.floor(width / 56));
+      const stepY = Math.max(1, Math.floor(height / 56));
+
+      let totalSamples = 0;
+      let uniformSamples = 0;
+      let opaqueSamples = 0;
+      let edgeSamples = 0;
+      const colorBuckets = new Set<number>();
+
+      for (let y = 0; y < height; y += stepY) {
+        let prevLum = -1;
+        for (let x = 0; x < width; x += stepX) {
+          const p = sampleAt(x, y);
+          totalSamples += 1;
+          if (p.a < 28) {
+            uniformSamples += 1;
+            continue;
+          }
+          opaqueSamples += 1;
+          const lum = (p.r * 299 + p.g * 587 + p.b * 114) / 1000;
+          const isNearCorner =
+            corner.a >= 28 &&
+            Math.abs(p.r - corner.r) <= 10 &&
+            Math.abs(p.g - corner.g) <= 10 &&
+            Math.abs(p.b - corner.b) <= 10;
+          const isNearWhite = lum >= 244 && Math.max(p.r, p.g, p.b) - Math.min(p.r, p.g, p.b) <= 14;
+          if (isNearCorner || isNearWhite) {
+            uniformSamples += 1;
+          }
+          if (prevLum >= 0 && Math.abs(lum - prevLum) >= 18) {
+            edgeSamples += 1;
+          }
+          prevLum = lum;
+
+          const bucket =
+            ((p.r >> 4) << 8) | ((p.g >> 4) << 4) | (p.b >> 4);
+          colorBuckets.add(bucket);
+        }
+      }
+
+      if (totalSamples > 0) {
+        const opaqueRatio = opaqueSamples / totalSamples;
+        const uniformRatio = uniformSamples / totalSamples;
+        const edgeRatio = edgeSamples / totalSamples;
+
+        if (opaqueRatio < 0.05) {
+          return { usable: false, reason: "image quasi transparente" };
+        }
+        if (uniformRatio >= 0.985 && edgeRatio < 0.004) {
+          return { usable: false, reason: "page blanche ou fond uni" };
+        }
+        if (edgeRatio < 0.008 && colorBuckets.size <= 3) {
+          return { usable: false, reason: "décoration plate sans contenu" };
+        }
+      }
+      return { usable: true };
+    }
+  }
+
+  // Fallback heuristic for JPEG / WebP: blank white or solid slides compress extremely tightly
+  const bytesPerPixel = buf.byteLength / pixelArea;
+  if (pixelArea >= 140_000 && bytesPerPixel < 0.016) {
+    return { usable: false, reason: "aplat blanc compressé" };
+  }
+  return { usable: true };
 }
 
 export function parseImageDimensions(buf: Buffer): {
@@ -483,6 +676,7 @@ async function extractPptxOrOdpCandidates(
       const seenPaths = new Set<string>();
       while ((im = imgRe.exec(slideXml)) !== null) {
         const entryPath = im[1].replace(/^\//, "");
+        if (DECORATIVE_MEDIA_NAME_RE.test(entryPath)) continue;
         if (seenPaths.has(entryPath)) continue;
         seenPaths.add(entryPath);
         const file = zip.file(entryPath);
@@ -501,7 +695,27 @@ async function extractPptxOrOdpCandidates(
     return { totalPages: Math.max(1, pageChunks.length), candidates };
   }
 
+  // Collect media inherited from slideMasters / slideLayouts (university/INRAE headers, backgrounds)
+  const masterMediaPaths = new Set<string>();
+  for (const relName of Object.keys(zip.files)) {
+    if (
+      /^ppt\/slide(?:Masters|Layouts)\/_rels\/[^/]+\.rels$/i.test(relName)
+    ) {
+      const relFile = zip.file(relName);
+      if (!relFile) continue;
+      const rels = parseRelsMap(await relFile.async("string"));
+      const baseDir = relName.replace(/\/_rels\/[^/]+$/, "");
+      for (const target of Array.from(rels.values())) {
+        if (/\.(?:png|jpe?g|gif|webp|emf|wmf|svg)$/i.test(target)) {
+          masterMediaPaths.add(resolveZipTarget(baseDir, target).toLowerCase());
+        }
+      }
+    }
+  }
+
   // PPTX / PPSX
+  let slideWidth = 9144000;
+  let slideHeight = 5143500;
   let slidePaths: string[] = [];
   const presFile = zip.file("ppt/presentation.xml");
   const presRelsFile = zip.file("ppt/_rels/presentation.xml.rels");
@@ -510,6 +724,11 @@ async function extractPptxOrOdpCandidates(
       presFile.async("string"),
       presRelsFile.async("string"),
     ]);
+    const sldSzM = /<p:sldSz\b[^>]*cx="(\d+)"[^>]*cy="(\d+)"/i.exec(presXml);
+    if (sldSzM) {
+      slideWidth = Math.max(1, Number.parseInt(sldSzM[1], 10) || slideWidth);
+      slideHeight = Math.max(1, Number.parseInt(sldSzM[2], 10) || slideHeight);
+    }
     const relsMap = parseRelsMap(presRelsXml);
     const sldIdRe = /<p:sldId\b[^>]*r:id="([^"]+)"[^>]*\/?>/gi;
     let m: RegExpExecArray | null;
@@ -605,20 +824,51 @@ async function extractPptxOrOdpCandidates(
 
     while ((picM = picRe.exec(slideXml)) !== null) {
       const picXml = picM[1];
+      const picNameM = /<p:cNvPr\b[^>]*name="([^"]+)"/i.exec(picXml);
+      const picName = picNameM?.[1] || "";
       const blipM = /<a:blip\b[^>]*r:embed="([^"]+)"/i.exec(picXml);
       if (!blipM?.[1]) continue;
       const target = relsMap.get(blipM[1]);
       if (!target) continue;
       const mediaPath = resolveZipTarget("ppt/slides", target);
+      if (masterMediaPaths.has(mediaPath.toLowerCase())) continue;
+      if (
+        DECORATIVE_MEDIA_NAME_RE.test(mediaPath) ||
+        DECORATIVE_MEDIA_NAME_RE.test(picName)
+      ) {
+        continue;
+      }
       if (seenZipPaths.has(mediaPath)) continue;
       seenZipPaths.add(mediaPath);
       const entry = zip.file(mediaPath);
       if (!entry) continue;
+      const box = extractEmuBox(picXml);
+      if (box) {
+        const slideArea = slideWidth * slideHeight;
+        const picAreaRatio = (box.w * box.h) / slideArea;
+        const topRatio = box.y / slideHeight;
+        const bottomRatio = (box.y + box.h) / slideHeight;
+        // Skip small corner/header/footer logos even if unique
+        if (picAreaRatio < 0.065 && (topRatio < 0.18 || bottomRatio > 0.82)) {
+          continue;
+        }
+      }
       const imgBuf = Buffer.from(await entry.async("uint8array"));
-      slidePics.push({ imgBuf, box: extractEmuBox(picXml) });
+      slidePics.push({ imgBuf, box });
     }
 
-    for (const pic of slidePics) {
+    const slideArea = slideWidth * slideHeight;
+    const filteredSlidePics =
+      slidePics.length > 1
+        ? slidePics.filter((p) => {
+            if (!p.box) return true;
+            const areaRatio = (p.box.w * p.box.h) / slideArea;
+            // Full-slide background decoration behind real content photos
+            return areaRatio < 0.88;
+          })
+        : slidePics;
+
+    for (const pic of filteredSlidePics) {
       let overlayBoxes: OverlayTextBox[] | undefined;
       if (slidePics.length === 1 && pic.box && positionedLabels.length >= 2) {
         const b = pic.box;
@@ -691,6 +941,7 @@ async function extractDocxOrOdtCandidates(
         const hrefM = /xlink:href="([^"]+)"/i.exec(attrs);
         if (hrefM?.[1]) {
           const entryPath = hrefM[1].replace(/^\//, "");
+          if (DECORATIVE_MEDIA_NAME_RE.test(entryPath)) continue;
           const file = zip.file(entryPath);
           if (file) {
             const pageNumber = Math.max(1, Math.floor(charAcc / 2200) + 1);
@@ -799,6 +1050,7 @@ async function extractDocxOrOdtCandidates(
       const target = relsMap.get(rId);
       if (!target) continue;
       const mediaPath = resolveZipTarget("word", target);
+      if (DECORATIVE_MEDIA_NAME_RE.test(mediaPath)) continue;
       const entry = zip.file(mediaPath);
       if (!entry) continue;
       candidates.push({
@@ -1041,12 +1293,15 @@ async function extractPdfCandidates(
           );
           if (rendered) {
             const buf = await fsp.readFile(path.join(workDir, rendered));
-            candidates.push({
-              buffer: buf,
-              pageNumber: pNum,
-              ...pageMeta(pNum),
-              preferSchemaHint: true,
-            });
+            const dims = parseImageDimensions(buf);
+            if (dims && analyzeImageVisualQuality(buf, dims).usable) {
+              candidates.push({
+                buffer: buf,
+                pageNumber: pNum,
+                ...pageMeta(pNum),
+                preferSchemaHint: true,
+              });
+            }
           }
         }
       }
@@ -1106,7 +1361,7 @@ export async function extractCourseImagesFromDocument(
     const rawManifest = await fsp.readFile(manifestPath, "utf8");
     const parsed = JSON.parse(rawManifest) as StoredManifest;
     if (
-      parsed.version === 1 &&
+      parsed.version === MANIFEST_VERSION &&
       parsed.sourceSize === stat.size &&
       parsed.sourceMtimeMs === sourceMtimeMs &&
       Array.isArray(parsed.images)
@@ -1153,7 +1408,10 @@ export async function extractCourseImagesFromDocument(
     return [];
   }
 
-  const minBytes = kind === "IMAGE" ? 800 : 1500;
+  const minBytes = kind === "IMAGE" ? 800 : 3000;
+  const minW = kind === "IMAGE" ? 130 : 180;
+  const minH = kind === "IMAGE" ? 100 : 130;
+  const maxAspect = kind === "IMAGE" ? 5.8 : 3.6;
   const pageSetsBySha = new Map<string, Set<number>>();
   const prepared: Array<{
     candidate: RawExtractedCandidate;
@@ -1167,9 +1425,27 @@ export async function extractCourseImagesFromDocument(
     if (cand.buffer.byteLength < minBytes) continue;
     const dims = parseImageDimensions(cand.buffer);
     if (!dims) continue;
-    if (dims.width < 130 || dims.height < 100) continue;
+    if (dims.width < minW || dims.height < minH) continue;
     const ratio = dims.width / dims.height;
-    if (ratio > 5.8 || ratio < 1 / 5.8) continue;
+    if (ratio > maxAspect || ratio < 1 / maxAspect) continue;
+
+    if (kind !== "IMAGE") {
+      if (
+        cand.slideTitle &&
+        COVER_OR_INSTITUTION_SLIDE_RE.test(cand.slideTitle.trim())
+      ) {
+        continue;
+      }
+      if (
+        cand.pageNumber === 1 &&
+        INSTITUTION_MENTION_RE.test(`${cand.slideTitle} ${cand.contextText}`) &&
+        cand.contextText.length < 320
+      ) {
+        continue;
+      }
+      const quality = analyzeImageVisualQuality(cand.buffer, dims);
+      if (!quality.usable) continue;
+    }
 
     const sha1 = crypto.createHash("sha1").update(cand.buffer).digest("hex");
     const pageKey = `${sha1}:${cand.pageNumber}`;
@@ -1185,9 +1461,14 @@ export async function extractCourseImagesFromDocument(
 
   // Filter out repeated slide master logos / header banners
   const filtered = prepared.filter((item) => {
-    if (totalPages >= 4) {
-      const pageCount = pageSetsBySha.get(item.sha1)?.size || 0;
-      if (pageCount >= 3) return false;
+    const pageCount = pageSetsBySha.get(item.sha1)?.size || 0;
+    if (totalPages >= 4 && pageCount >= 3) return false;
+    if (
+      totalPages >= 2 &&
+      pageCount >= 2 &&
+      Math.min(item.dims.width, item.dims.height) <= 450
+    ) {
+      return false;
     }
     return true;
   });
@@ -1229,7 +1510,7 @@ export async function extractCourseImagesFromDocument(
   }
 
   const manifest: StoredManifest = {
-    version: 1,
+    version: MANIFEST_VERSION,
     sourceSize: stat.size,
     sourceMtimeMs,
     images,
@@ -1263,7 +1544,8 @@ export async function saveClientRenderedPageImage(
   const rawB64 = b64Match ? b64Match[2] : input.base64;
   const buf = Buffer.from(rawB64, "base64");
   const dims = parseImageDimensions(buf);
-  if (!dims || dims.width < 130 || dims.height < 100) return null;
+  if (!dims || dims.width < 180 || dims.height < 130) return null;
+  if (!analyzeImageVisualQuality(buf, dims).usable) return null;
 
   const cacheDir = getExtractedImagesDir(doc.id);
   await fsp.mkdir(cacheDir, { recursive: true });

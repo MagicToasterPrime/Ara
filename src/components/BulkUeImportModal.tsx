@@ -38,6 +38,7 @@ interface BulkUeImportModalProps {
 
 interface QueueItem extends ScannedFileItem {
   status: "pending" | "uploading" | "done" | "error";
+  phase?: "uploading" | "processing";
   loadedBytes: number;
   errorMessage?: string;
 }
@@ -45,7 +46,9 @@ interface QueueItem extends ScannedFileItem {
 const COLORS = ["#D99B26", "#3D6B99", "#3B7A57", "#C83E4D", "#1F7A8C", "#6E3B7A"];
 
 function formatSize(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} Ko`;
+  if (bytes <= 0) return "0 o";
+  if (bytes < 1024) return `${bytes} o`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} Ko`;
   if (bytes >= 1024 * 1024 * 1024) {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} Go`;
   }
@@ -120,6 +123,11 @@ export function BulkUeImportModal({
   );
   const failedItems = useMemo(
     () => items.filter((i) => i.status === "error"),
+    [items]
+  );
+
+  const activeItems = useMemo(
+    () => items.filter((i) => i.status === "uploading"),
     [items]
   );
 
@@ -542,9 +550,15 @@ export function BulkUeImportModal({
 
               {running && (
                 <div className="border-b border-border bg-pinned px-3 py-2">
-                  <div className="mb-1 flex justify-between font-mono text-[10px] text-ink">
-                    <span>Import en cours...</span>
-                    <span>{pct}%</span>
+                  <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[10px] text-ink">
+                    <span className="truncate">
+                      {activeItems.length > 0
+                        ? activeItems[0].phase === "processing"
+                          ? `Traitement serveur · ${activeItems[0].file.name}`
+                          : `Envoi · ${activeItems[0].file.name}`
+                        : "Import en cours..."}
+                    </span>
+                    <span className="shrink-0">{pct}%</span>
                   </div>
                   <div className="h-1.5 w-full bg-card">
                     <div
@@ -645,6 +659,8 @@ export function BulkUeImportModal({
               <span>
                 {running
                   ? `${pct}%`
+                  : failedItems.length > 0 && doneSummary
+                  ? `Réessayer (${failedItems.length})`
                   : mode === "NEW"
                   ? `Créer & Importer (${items.length})`
                   : `Importer (${items.length})`}

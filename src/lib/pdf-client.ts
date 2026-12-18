@@ -146,16 +146,51 @@ export async function extractIllustratedPdfPagesForAi(
       const fullText = runs.map((r) => r.str).join(" ");
       const words = fullText.trim().split(/\s+/).filter(Boolean).length;
 
+      let hasImageOp = false;
+      try {
+        const ops = await page.getOperatorList();
+        const OPS = pdfjsLib.OPS;
+        hasImageOp = ops.fnArray.some(
+          (fn) =>
+            fn === OPS.paintImageXObject ||
+            fn === OPS.paintInlineImageXObject ||
+            fn === OPS.paintImageMaskXObject
+        );
+      } catch {
+        hasImageOp = false;
+      }
+
+      const isAdminOrCover =
+        /\b(?:sommaire|plan\s+du\s+cours|merci|questions?\s*\??|bibliographie|r[eé]f[eé]rences|remerciements)\b/i.test(
+          fullText
+        ) && words < 55;
+      const isInstitutionCover =
+        p === 1 &&
+        /\b(?:inrae?|cnrs|vetagro|oniris|enva|envt|minist[eè]re|universit[eé])\b/i.test(
+          fullText
+        ) &&
+        words < 70;
+
+      if (isAdminOrCover || isInstitutionCover) continue;
+      if (!hasImageOp && words === 0) continue;
+
       let score = 0;
-      if (/\b(?:fig(?:ure)?\.?|sch[eé]ma|diagramme|l[eé]gende|anatomie|coupe|race)\b/i.test(fullText)) {
-        score += 10;
+      if (hasImageOp) score += 10;
+      if (
+        /\b(?:fig(?:ure)?\.?|sch[eé]ma|diagramme|l[eé]gende|anatomie|coupe|race|photo)\b/i.test(
+          fullText
+        )
+      ) {
+        score += 9;
       }
       if (runs.length >= 3 && runs.length <= 28 && words <= 140) {
-        score += 6;
+        score += 5;
       }
-      if (p === 1 && words < 45) score -= 5;
+      if (p === 1 && words < 45 && !hasImageOp) score -= 8;
       if (words > 360) score -= 6;
-      scored.push({ pageNumber: p, score });
+      if (score > 0) {
+        scored.push({ pageNumber: p, score });
+      }
     }
 
     scored.sort((a, b) => b.score - a.score || a.pageNumber - b.pageNumber);
@@ -174,6 +209,29 @@ export async function extractIllustratedPdfPagesForAi(
       if (!ctx) continue;
 
       await page.render({ canvasContext: ctx, viewport }).promise;
+
+      // Skip blank or near-empty white pages before uploading
+      try {
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const step = Math.max(4, Math.floor((canvas.width * canvas.height) / 2500)) * 4;
+        let sampled = 0;
+        let nonWhite = 0;
+        for (let idx = 0; idx + 2 < imgData.length; idx += step) {
+          sampled += 1;
+          const r = imgData[idx];
+          const g = imgData[idx + 1];
+          const b = imgData[idx + 2];
+          if (r < 240 || g < 240 || b < 240) {
+            nonWhite += 1;
+          }
+        }
+        if (sampled > 0 && nonWhite / sampled < 0.015) {
+          continue;
+        }
+      } catch {
+        // Ignore pixel check failure on tainted canvas
+      }
+
       const base64 = canvas.toDataURL("image/jpeg", 0.85);
 
       const tc = await page.getTextContent();

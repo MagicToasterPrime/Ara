@@ -300,11 +300,40 @@ export async function uploadSingleFileWithProgress(params: {
     );
     xhr.setRequestHeader("x-skip-worker", params.skipWorker ? "1" : "0");
 
+    let settled = false;
+    let lastProgressAt = Date.now();
+    let uploadFinishedAt: number | null = null;
+    let abortReason: string | null = null;
+
+    const watchdog = window.setInterval(() => {
+      if (settled) return;
+      const now = Date.now();
+      if (uploadFinishedAt !== null) {
+        if (now - uploadFinishedAt > 90_000) {
+          abortReason = "Délai de traitement serveur dépassé (90 s).";
+          xhr.abort();
+        }
+      } else if (now - lastProgressAt > 45_000) {
+        abortReason = "Envoi bloqué (aucune donnée transmise depuis 45 s).";
+        xhr.abort();
+      }
+    }, 5_000);
+
+    const cleanup = () => {
+      settled = true;
+      window.clearInterval(watchdog);
+      if (params.signal) {
+        params.signal.removeEventListener("abort", onAbort);
+      }
+    };
+
     const onAbort = () => {
+      abortReason = "Annulé";
       xhr.abort();
     };
     if (params.signal) {
       if (params.signal.aborted) {
+        window.clearInterval(watchdog);
         resolve({ ok: false, status: 0, error: "Annulé" });
         return;
       }
@@ -312,14 +341,24 @@ export async function uploadSingleFileWithProgress(params: {
     }
 
     xhr.upload.onprogress = (ev) => {
+      lastProgressAt = Date.now();
       const total = ev.lengthComputable ? ev.total : params.file.size;
-      params.onProgress(ev.loaded, Math.max(1, total));
+      const safeTotal = Math.max(1, total);
+      if (ev.loaded >= safeTotal && uploadFinishedAt === null) {
+        uploadFinishedAt = Date.now();
+      }
+      params.onProgress(ev.loaded, safeTotal);
+    };
+
+    xhr.upload.onload = () => {
+      lastProgressAt = Date.now();
+      if (uploadFinishedAt === null) {
+        uploadFinishedAt = Date.now();
+      }
     };
 
     xhr.onload = () => {
-      if (params.signal) {
-        params.signal.removeEventListener("abort", onAbort);
-      }
+      cleanup();
       let data: {
         error?: string;
         document?: { id: string; title: string; pageCount?: number };
@@ -356,9 +395,7 @@ export async function uploadSingleFileWithProgress(params: {
     };
 
     xhr.onerror = () => {
-      if (params.signal) {
-        params.signal.removeEventListener("abort", onAbort);
-      }
+      cleanup();
       resolve({
         ok: false,
         status: 0,
@@ -368,7 +405,8 @@ export async function uploadSingleFileWithProgress(params: {
     };
 
     xhr.onabort = () => {
-      resolve({ ok: false, status: 0, error: "Annulé" });
+      cleanup();
+      resolve({ ok: false, status: 0, error: abortReason || "Annulé" });
     };
 
     xhr.send(params.file);
@@ -387,6 +425,7 @@ export async function runConcurrentUploadQueue<
     id: string,
     patch: {
       status: "uploading" | "done" | "error";
+      phase?: "uploading" | "processing";
       loadedBytes?: number;
       errorMessage?: string;
       documentId?: string;
@@ -413,18 +452,47 @@ export async function runConcurrentUploadQueue<
 
   async function processOne(item: T) {
     if (signal?.aborted) return;
-    onItemUpdate(item.id, { status: "uploading", loadedBytes: 0 });
-    const res = await uploadSingleFileWithProgress({
-      file: item.file,
-      chapterId: resolveChapterId(item),
-      category,
-      customTitle: items.length === 1 ? singleTitle : undefined,
-      skipWorker: item.id !== lastItemId,
-      signal,
-      onProgress: (loaded) => {
-        onItemUpdate(item.id, { status: "uploading", loadedBytes: loaded });
-      },
-    });
+    const chapterId = resolveChapterId(item);
+    let res: StreamUploadResponse = { ok: false, status: 0, error: "Annulé" };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted) return;
+      onItemUpdate(item.id, {
+        status: "uploading",
+        phase: "uploading",
+        loadedBytes: 0,
+      });
+      res = await uploadSingleFileWithProgress({
+        file: item.file,
+        chapterId,
+        category,
+        customTitle: items.length === 1 ? singleTitle : undefined,
+        skipWorker: item.id !== lastItemId,
+        signal,
+        onProgress: (loaded, total) => {
+          onItemUpdate(item.id, {
+            status: "uploading",
+            phase: loaded >= total ? "processing" : "uploading",
+            loadedBytes: loaded,
+          });
+        },
+      });
+
+      const isTransient =
+        !res.ok &&
+        !signal?.aborted &&
+        res.error !== "Annulé" &&
+        (res.status === 0 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504) &&
+        !/introuvable|vide|inaccessible/i.test(res.error || "");
+
+      if (res.ok || !isTransient || attempt === 1) {
+        break;
+      }
+      await new Promise((r) => window.setTimeout(r, 1500));
+    }
 
     if (res.ok && res.document) {
       succeeded += 1;
@@ -449,9 +517,9 @@ export async function runConcurrentUploadQueue<
     }
   }
 
-  // Concurrent pool (3 workers) for files < 25 MB
+  // Concurrent pool (2 workers) for files < 25 MB to avoid Caddy/HTTP2 congestion
   let cursor = 0;
-  const workerCount = Math.min(3, smallItems.length);
+  const workerCount = Math.min(2, smallItems.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
       while (cursor < smallItems.length && !signal?.aborted) {

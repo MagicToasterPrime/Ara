@@ -14,6 +14,7 @@ export interface ExtractedPdfResult {
   hasExtractableText: boolean;
   totalTextChars: number;
   ocrUsed?: boolean;
+  needsOcr?: boolean;
   parseError?: string;
 }
 
@@ -101,7 +102,8 @@ export function normalizePdfExtractedText(raw: string): string {
 }
 
 export async function extractPdfPages(
-  buffer: Buffer
+  buffer: Buffer,
+  options?: { skipOcr?: boolean; maxOcrPages?: number }
 ): Promise<ExtractedPdfResult> {
   try {
     // Dynamic require so Next.js serverComponentsExternalPackages loads pdf-parse cleanly at runtime
@@ -365,26 +367,79 @@ export async function extractPdfPages(
       0
     );
     const hasExtractableText = totalTextChars >= MIN_USABLE_TEXT_CHARS;
+    const lowTextPages = pages.filter(
+      (p) => (p.rawTextLength ?? getMeaningfulTextLength(p.text)) < 45
+    ).length;
+    const isLikelyScanned =
+      !hasExtractableText ||
+      (pageCount >= 2 &&
+        totalTextChars / pageCount < 55 &&
+        lowTextPages / Math.max(1, pageCount) >= 0.5);
 
-    if (!hasExtractableText) {
+    if (isLikelyScanned && options?.skipOcr) {
+      return {
+        pageCount,
+        pages: hasExtractableText
+          ? pages.filter(
+              (p) => (p.rawTextLength ?? getMeaningfulTextLength(p.text)) > 0
+            )
+          : [],
+        hasExtractableText: false,
+        totalTextChars,
+        ocrUsed: false,
+        needsOcr: true,
+      };
+    }
+
+    if (isLikelyScanned) {
       const ocrRes = await extractPdfTextViaOcr(
         buffer,
-        Math.min(pageCount, 50),
+        Math.min(pageCount, options?.maxOcrPages || 120),
         normalizePdfExtractedText
       );
+
+      // Merge native text and OCR per page, picking whichever extracted more real characters
+      const nativeMap = new Map<number, ExtractedPdfPage>();
+      for (const p of pages) nativeMap.set(p.pageNumber, p);
+      const ocrMap = new Map<number, ExtractedPdfPage>();
+      for (const p of ocrRes.pages) ocrMap.set(p.pageNumber, p);
+
+      const mergedPages: ExtractedPdfPage[] = [];
+      for (let pn = 1; pn <= Math.max(pageCount, ocrRes.pages.length); pn += 1) {
+        const nat = nativeMap.get(pn);
+        const ocrP = ocrMap.get(pn);
+        const natLen = nat
+          ? nat.rawTextLength ?? getMeaningfulTextLength(nat.text)
+          : 0;
+        const ocrLen = ocrP
+          ? ocrP.rawTextLength ?? getMeaningfulTextLength(ocrP.text)
+          : 0;
+        if (ocrP && ocrLen > natLen) {
+          mergedPages.push(ocrP);
+        } else if (nat && natLen > 0) {
+          mergedPages.push(nat);
+        }
+      }
+
+      const mergedTotalChars = mergedPages.reduce(
+        (sum, p) => sum + (p.rawTextLength ?? getMeaningfulTextLength(p.text)),
+        0
+      );
+
       if (
-        ocrRes.pages.length > 0 &&
-        ocrRes.totalTextChars >= MIN_USABLE_TEXT_CHARS
+        mergedPages.length > 0 &&
+        mergedTotalChars >= MIN_USABLE_TEXT_CHARS
       ) {
         console.log(
-          `[PDF/OCR] Fallback OCR réussi : ${ocrRes.totalTextChars} caractères récupérés sur ${ocrRes.pages.length} page(s).`
+          `[PDF/OCR] OCR réussi : ${mergedTotalChars} caractères récupérés sur ${mergedPages.length} page(s).`
         );
         return {
-          pageCount: Math.max(pageCount, ocrRes.pages.length),
-          pages: ocrRes.pages,
+          pageCount: Math.max(pageCount, mergedPages.length),
+          pages: mergedPages,
           hasExtractableText: true,
-          totalTextChars: ocrRes.totalTextChars,
-          ocrUsed: true,
+          totalTextChars: mergedTotalChars,
+          ocrUsed: ocrRes.used && ocrRes.totalTextChars > 0,
+          needsOcr: false,
         };
       }
 
@@ -401,6 +456,7 @@ export async function extractPdfPages(
         hasExtractableText: false,
         totalTextChars,
         ocrUsed: ocrRes.used,
+        needsOcr: !ocrRes.used,
       };
     }
 

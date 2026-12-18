@@ -98,10 +98,13 @@ async function ingestStoredFile(params: {
   }
 
   const resolvedMime = inferMimeType(sanitizedFileName, clientMimeType);
+  // Skip slow OCR during the HTTP upload so large/scanned PDFs return immediately;
+  // scanned PDFs are queued as PENDING and OCR'd asynchronously by the background indexer.
   const extracted = await extractDocumentContentFromDisk(
     absolutePath,
     sanitizedFileName,
-    resolvedMime
+    resolvedMime,
+    { skipOcr: true }
   );
 
   if (extracted.fatalError) {
@@ -172,7 +175,34 @@ async function ingestStoredFile(params: {
     }
   }
 
-  // Non-text media (video, audio, image, legacy Office) or scanned PDF without OCR text:
+  // Scanned PDF without text layer: enqueue for async background OCR + indexing
+  if (extracted.needsOcr) {
+    const ocrNote = "PDF scanné — OCR automatique en file d'attente";
+    await setDocumentProcessingStatus(doc.id, "PENDING", ocrNote);
+    return {
+      index,
+      fileName: rawFileName,
+      fileSize: byteLength,
+      ok: true,
+      status: "queued",
+      processingStatus: "PENDING",
+      document: {
+        ...doc,
+        processingStatus: "PENDING" as DocumentProcessingStatus,
+        processingError: ocrNote,
+        upvoteCount: 0,
+        hasUpvoted: false,
+      },
+      indexing: {
+        indexed: false,
+        chunkCount: 0,
+        scheduledNightly: true,
+      },
+      scheduledNightly: true,
+    };
+  }
+
+  // Non-text media (video, audio, image, legacy Office) or unreadable document:
   // Stored cleanly with status MEDIA so it stays viewable online and never clogs the AI queue.
   const mediaNote = extracted.isTextExtractable
     ? "Lecture seule (sans texte extractible)"

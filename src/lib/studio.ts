@@ -3661,8 +3661,13 @@ export async function getBackgroundQueueSnapshot(): Promise<BackgroundQueueSnaps
       errorDocuments += 1;
       continue;
     }
+    const isRecoverableScannedPdf =
+      docStatus?.processingStatus === "MEDIA" &&
+      isTextExtractableFile(doc.fileName, doc.mimeType) &&
+      /sans texte extractible|ocr/i.test(docStatus.processingError || "");
+
     if (
-      docStatus?.processingStatus === "MEDIA" ||
+      (docStatus?.processingStatus === "MEDIA" && !isRecoverableScannedPdf) ||
       !isTextExtractableFile(doc.fileName, doc.mimeType)
     ) {
       mediaDocuments += 1;
@@ -4012,8 +4017,13 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
 
       for (const doc of unindexedDocs) {
         if (shouldAbort()) break;
-        const st = statusMap.get(doc.id)?.processingStatus;
-        if (st === "ERROR" || st === "MEDIA") {
+        const stMeta = statusMap.get(doc.id);
+        const st = stMeta?.processingStatus;
+        const isRecoverableScanned =
+          st === "MEDIA" &&
+          isTextExtractableFile(doc.fileName, doc.mimeType) &&
+          /sans texte extractible|ocr/i.test(stMeta?.processingError || "");
+        if (st === "ERROR" || (st === "MEDIA" && !isRecoverableScanned)) {
           continue;
         }
         if (!isTextExtractableFile(doc.fileName, doc.mimeType)) {
@@ -4024,7 +4034,9 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
         state.currentPhase = "INDEXING";
         state.currentDocumentId = doc.id;
         state.currentAiKind = null;
-        state.currentTaskLabel = `Indexation RAG : ${doc.title}`;
+        state.currentTaskLabel = isRecoverableScanned
+          ? `OCR & Indexation : ${doc.title}`
+          : `Indexation RAG : ${doc.title}`;
         state.currentItemProgressPercent = 0;
         state.currentItemStartedAtMs = Date.now();
 

@@ -83,12 +83,33 @@ function countAlnumChars(text: string): number {
 }
 
 /**
- * Fallback OCR pipeline (`pdftoppm` -> grayscale PNG 150dpi -> `tesseract`) for scanned PDFs.
- * Always cleans up its temporary working folder in `finally`.
+ * Fallback OCR pipeline (`pdftoppm` -> grayscale PNG 180dpi -> `tesseract` CLI or WASM) for scanned PDFs.
+ * Runs page OCR with bounded concurrency (3 workers) and always cleans up its temp folder.
  */
+async function recognizeImageWithWasmFallback(imgPath: string): Promise<string> {
+  try {
+    const imgBuf = await fsp.readFile(imgPath);
+    const { createWorker, PSM } = await import("tesseract.js");
+    const worker = await createWorker(["fra", "eng"]).catch(() =>
+      createWorker("eng")
+    );
+    try {
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.AUTO,
+      });
+      const res = await worker.recognize(imgBuf);
+      return res?.data?.text || "";
+    } finally {
+      await worker.terminate().catch(() => null);
+    }
+  } catch {
+    return "";
+  }
+}
+
 export async function extractPdfTextViaOcr(
   buffer: Buffer,
-  maxPages = 50,
+  maxPages = 120,
   normalizeFn: (raw: string) => string = basicNormalizeText
 ): Promise<{
   used: boolean;
@@ -96,11 +117,11 @@ export async function extractPdfTextViaOcr(
   totalTextChars: number;
 }> {
   const tools = await checkOcrToolsAvailable();
-  if (!tools.available) {
+  if (!tools.hasPdftoppm) {
     return { used: false, pages: [], totalTextChars: 0 };
   }
 
-  const safeMaxPages = Math.max(1, Math.min(80, maxPages || 50));
+  const safeMaxPages = Math.max(1, Math.min(150, maxPages || 120));
   const workDir = path.join(os.tmpdir(), `ara-ocr-${crypto.randomUUID()}`);
 
   try {
@@ -114,7 +135,7 @@ export async function extractPdfTextViaOcr(
         "-png",
         "-gray",
         "-r",
-        "150",
+        "180",
         "-f",
         "1",
         "-l",
@@ -122,7 +143,7 @@ export async function extractPdfTextViaOcr(
         pdfPath,
         path.join(workDir, "page"),
       ],
-      { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 }
+      { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
     );
 
     const entries = await fsp.readdir(workDir);
@@ -134,50 +155,71 @@ export async function extractPdfTextViaOcr(
         return na - nb;
       });
 
-    const pages: OcrExtractedPage[] = [];
-    let totalTextChars = 0;
+    const pageResults: Array<OcrExtractedPage | null> = new Array(
+      pngFiles.length
+    ).fill(null);
 
-    for (let i = 0; i < pngFiles.length; i += 1) {
-      const file = pngFiles[i];
-      const pageNumMatch = file.match(/(\d+)/);
-      const pageNumber = pageNumMatch
-        ? Number.parseInt(pageNumMatch[1], 10)
-        : i + 1;
-      const imgPath = path.join(workDir, file);
+    let cursor = 0;
+    const workerCount = Math.min(3, pngFiles.length);
 
-      let ocrRaw = "";
-      try {
-        const res = await execFileAsync(
-          "tesseract",
-          [imgPath, "stdout", "-l", "fra+eng", "--psm", "6"],
-          { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 }
-        );
-        ocrRaw = res.stdout || "";
-      } catch {
-        try {
-          const fallback = await execFileAsync(
-            "tesseract",
-            [imgPath, "stdout", "-l", "eng", "--psm", "6"],
-            { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 }
-          );
-          ocrRaw = fallback.stdout || "";
-        } catch {
-          ocrRaw = "";
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < pngFiles.length) {
+          const i = cursor;
+          cursor += 1;
+          const file = pngFiles[i];
+          const pageNumMatch = file.match(/(\d+)/);
+          const pageNumber = pageNumMatch
+            ? Number.parseInt(pageNumMatch[1], 10)
+            : i + 1;
+          const imgPath = path.join(workDir, file);
+
+          let ocrRaw = "";
+          if (tools.hasTesseract) {
+            for (const attempt of [
+              { lang: "fra+eng", psm: "3" },
+              { lang: "fra+eng", psm: "6" },
+              { lang: "eng", psm: "3" },
+            ]) {
+              try {
+                const res = await execFileAsync(
+                  "tesseract",
+                  [imgPath, "stdout", "-l", attempt.lang, "--psm", attempt.psm],
+                  { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }
+                );
+                if (countAlnumChars(res.stdout || "") >= 12) {
+                  ocrRaw = res.stdout || "";
+                  break;
+                }
+                if (!ocrRaw && res.stdout) ocrRaw = res.stdout;
+              } catch {
+                // Try next mode
+              }
+            }
+          }
+
+          if (!ocrRaw.trim()) {
+            ocrRaw = await recognizeImageWithWasmFallback(imgPath);
+          }
+
+          const cleaned = normalizeFn(ocrRaw);
+          const charLen = countAlnumChars(cleaned);
+          if (charLen > 0) {
+            pageResults[i] = {
+              pageNumber,
+              text: cleaned,
+              imageCount: 1,
+              rawTextLength: charLen,
+            };
+          }
         }
-      }
+      })
+    );
 
-      const cleaned = normalizeFn(ocrRaw);
-      const charLen = countAlnumChars(cleaned);
-      if (charLen > 0) {
-        totalTextChars += charLen;
-        pages.push({
-          pageNumber,
-          text: cleaned,
-          imageCount: 1,
-          rawTextLength: charLen,
-        });
-      }
-    }
+    const pages = pageResults.filter(
+      (p): p is OcrExtractedPage => p !== null
+    );
+    const totalTextChars = pages.reduce((sum, p) => sum + p.rawTextLength, 0);
 
     return {
       used: true,

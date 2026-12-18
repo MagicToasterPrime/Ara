@@ -23,6 +23,7 @@ export interface DocumentExtractionResult {
   pageCount: number;
   pages: ExtractedPdfPage[];
   hasExtractableText: boolean;
+  needsOcr?: boolean;
   fatalError?: string;
 }
 
@@ -469,7 +470,8 @@ function stripRtfBasic(raw: string): string {
 export async function extractDocumentContentFromDisk(
   filePath: string,
   fileName: string,
-  mimeType?: string
+  mimeType?: string,
+  options?: { skipOcr?: boolean }
 ): Promise<DocumentExtractionResult> {
   const kind = getFileKind(fileName, mimeType);
   const textExtractable = isTextExtractableFile(fileName, mimeType);
@@ -511,7 +513,9 @@ export async function extractDocumentContentFromDisk(
           fatalError: "PDF invalide ou corrompu.",
         };
       }
-      const extracted = await extractPdfPages(buffer);
+      const extracted = await extractPdfPages(buffer, {
+        skipOcr: options?.skipOcr,
+      });
       if (extracted.parseError) {
         return {
           kind,
@@ -530,6 +534,7 @@ export async function extractDocumentContentFromDisk(
         hasExtractableText:
           extracted.hasExtractableText &&
           hasUsableExtractedText(extracted.pages),
+        needsOcr: Boolean(extracted.needsOcr),
       };
     }
 

@@ -68,6 +68,22 @@ const OCCLUSION_INTENT_RE =
 const ADMIN_ENTITY_RE =
   /^(?:plan|sommaire|introduction|conclusion|objectifs?|bibliographie|merci|questions?|annexe|table\s+des\s+mati[eè]res|diapo\s*\d+|page\s*\d+)$/i;
 
+const INSTITUTIONAL_LOGO_TEXT_RE =
+  /\b(?:inrae?|cnrs|inserm|cirad|anses|vetagro|oniris|enva|envt|envl|r[eé]publique\s+fran[cç]aise|minist[eè]re|creativecommons|copyright|tous\s+droits\s+r[eé]serv[eé]s)\b/i;
+
+function isLikelyInstitutionalLogoOnly(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return false;
+  if (!INSTITUTIONAL_LOGO_TEXT_RE.test(clean)) return false;
+  const withoutBrand = clean
+    .replace(
+      /\b(?:inrae?|cnrs|inserm|cirad|anses|vetagro|oniris|enva|envt|envl|r[eé]publique|fran[cç]aise|minist[eè]re|agricole|science|alimentation|environnement|universit[eé]|umr|campus|lyon|toulouse|nantes|alfort|copyright|https?:\/\/\S+)\b/gi,
+      ""
+    )
+    .replace(/[^a-zA-ZÀ-ÿ]/g, "");
+  return withoutBrand.length < 18;
+}
+
 const VISUAL_QUIZ_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
@@ -669,6 +685,7 @@ export async function synthesizeImageFallbackChunks(
 
     const ocr = await extractOcrBoxesFromImageBuffer(diskImg.buffer);
     const ocrText = ocr.boxes.map((b) => b.text).join(" ").trim();
+    if (isLikelyInstitutionalLogoOnly(ocrText)) continue;
     const base64 = `data:${diskImg.mimeType};base64,${diskImg.buffer.toString("base64")}`;
     const visionDesc = await describeImageWithOllama(
       base64,

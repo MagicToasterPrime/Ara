@@ -37,6 +37,7 @@ type QueueStatus = "pending" | "uploading" | "done" | "error";
 
 interface QueueItem extends ScannedFileItem {
   status: QueueStatus;
+  phase?: "uploading" | "processing";
   loadedBytes: number;
   errorMessage?: string;
 }
@@ -576,7 +577,9 @@ export function BulkResourceUploader({
                     {item.status === "uploading" && (
                       <span className="inline-flex items-center gap-1 font-mono text-[10px] text-ink">
                         <Loader2 className="h-3 w-3 animate-spin" />
-                        <span>{pct}%</span>
+                        <span>
+                          {item.phase === "processing" ? "Serveur..." : `${pct}%`}
+                        </span>
                       </span>
                     )}
                     {item.status === "done" && (
