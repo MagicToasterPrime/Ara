@@ -233,7 +233,7 @@ EOF
   chown -R "${APP_USER}:${APP_USER}" "${APP_DIR}"
   chmod 600 "${APP_DIR}/.env"
   chmod 750 "${APP_DIR}/storage/uploads" "${APP_DIR}/storage/backups"
-  chmod +x "${APP_DIR}/update.sh" "${APP_DIR}/install.sh" 2>/dev/null || true
+  chmod +x "${APP_DIR}/update.sh" "${APP_DIR}/install.sh" "${APP_DIR}/restart.sh" 2>/dev/null || true
   chmod +x "${APP_DIR}/scripts/"*.sh 2>/dev/null || true
   log_ok "Build de production et schéma PostgreSQL à jour."
 
