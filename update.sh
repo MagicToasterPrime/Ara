@@ -139,7 +139,7 @@ main() {
 
   # Mise à niveau du pool PostgreSQL (évite la saturation sous polling/workers parallèles)
   if grep -qE '^DATABASE_URL=.*connection_limit=(5|10)\b' "${APP_DIR}/.env"; then
-    sed -i -E 's|connection_limit=(5|10)\b|connection_limit=25|g' "${APP_DIR}/.env"
+    sed -i -E 's#connection_limit=(5|10)\b#connection_limit=25#g' "${APP_DIR}/.env"
     if ! grep -q 'pool_timeout=' "${APP_DIR}/.env"; then
       sed -i -E 's|(DATABASE_URL="[^"]+)"|\1\&pool_timeout=20"|' "${APP_DIR}/.env"
     fi
