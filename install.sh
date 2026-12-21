@@ -403,34 +403,10 @@ ufw --force enable >/dev/null
 log_ok "Pare-feu UFW actif (22, 80, 443, 3000 ouverts ; 5432 et 11434 bloqués depuis l'extérieur)."
 
 # ------------------------------------------------------------------------------
-# 9. Sauvegarde quotidienne automatisée (PostgreSQL + PDFs, rétention 7 jours)
+# 9. Watchdog auto-réparateur (sans sauvegarde automatique des PDF pour préserver le disque)
 # ------------------------------------------------------------------------------
-log_info "9/9 — Mise en place des sauvegardes automatiques quotidiennes (03h30)..."
-cat > /usr/local/bin/ara-backup.sh <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-APP_DIR="${APP_DIR}"
-APP_USER="${APP_USER}"
-BACKUP_DIR="\${APP_DIR}/storage/backups"
-mkdir -p "\${BACKUP_DIR}" "\${APP_DIR}/storage/uploads"
-set -a
-source "\${APP_DIR}/.env"
-set +a
-
-STAMP="\$(date +%Y%m%d_%H%M%S)"
-cd "\${APP_DIR}"
-docker compose exec -T postgres pg_dump -U "\${POSTGRES_USER:-ara}" "\${POSTGRES_DB:-ara}" | gzip > "\${BACKUP_DIR}/db_\${STAMP}.sql.gz"
-tar -czf "\${BACKUP_DIR}/uploads_\${STAMP}.tar.gz" -C "\${APP_DIR}/storage" uploads
-chmod 640 "\${BACKUP_DIR}/db_\${STAMP}.sql.gz" "\${BACKUP_DIR}/uploads_\${STAMP}.tar.gz"
-chown -R "\${APP_USER}:\${APP_USER}" "\${BACKUP_DIR}" || true
-find "\${BACKUP_DIR}" -type f -mtime +7 -delete
-EOF
-chmod 700 /usr/local/bin/ara-backup.sh
-
-cat > /etc/cron.d/ara-backup <<'EOF'
-30 3 * * * root /usr/local/bin/ara-backup.sh >> /var/log/ara-backup.log 2>&1
-EOF
-chmod 644 /etc/cron.d/ara-backup
+log_info "9/9 — Mise en place du watchdog auto-réparateur (toutes les 2 min)..."
+rm -f /etc/cron.d/ara-backup /usr/local/bin/ara-backup.sh
 
 cat > /usr/local/bin/ara-watchdog.sh <<EOF
 #!/usr/bin/env bash
@@ -490,7 +466,7 @@ cat > /etc/cron.d/ara-watchdog <<'EOF'
 EOF
 chmod 644 /etc/cron.d/ara-watchdog
 systemctl enable --now cron || true
-log_ok "Sauvegarde quotidienne (03h30) et watchdog auto-réparateur (toutes les 2 min) configurés."
+log_ok "Watchdog auto-réparateur (toutes les 2 min) configuré."
 
 # ------------------------------------------------------------------------------
 # Récapitulatif final
@@ -506,7 +482,6 @@ else
   echo "  URL directe      : http://${SERVER_IP}:${PORT:-3000}"
 fi
 echo "  Stockage PDF     : ${APP_DIR}/storage/uploads (chmod 750)"
-echo "  Sauvegardes      : ${APP_DIR}/storage/backups (tous les jours à 03h30, 7j)"
 echo "  Base de données  : Docker 'ara-postgres' (PostgreSQL 16 + pgvector sur 127.0.0.1)"
 echo "  IA Spix          : Ollama (${OLLAMA_MODEL:-gemma3:12b}) isolé sur 127.0.0.1:11434"
 echo "  Sécurité         : UFW + Fail2ban + X-Robots-Tag noindex + robots.txt anti-IA"
@@ -517,6 +492,5 @@ echo "    en premier, puis validez chaque étudiant depuis /admin."
 echo ""
 echo "  Commandes utiles :"
 echo "    - Logs app         : journalctl -u ara -f"
-echo "    - Backup manuel    : sudo /usr/local/bin/ara-backup.sh"
 echo "    - Redémarrer Caddy : sudo systemctl reload caddy"
 echo "=============================================================================="

@@ -195,34 +195,26 @@ export async function runManualBackup(): Promise<{
     }
   }
 
-  // 2. Archive PDF uploads if directory exists and tar binary is available
-  const storageRoot = path.join(process.cwd(), "storage");
-  const uploadsDir = path.join(storageRoot, "uploads");
+  // 2. Keep only the 2 most recent DB snapshots and drop any legacy uploads_*.tar.gz archives
   try {
-    const upStat = await fsp.stat(uploadsDir);
-    if (upStat.isDirectory()) {
-      const uploadsArchive = `uploads_${stamp}.tar.gz`;
-      await execFileAsync(
-        "tar",
-        ["-czf", path.join(backupDir, uploadsArchive), "-C", storageRoot, "uploads"],
-        { timeout: 120_000 }
-      );
-      createdFiles.push(uploadsArchive);
-    }
-  } catch {
-    // Non-fatal if uploads dir is empty or tar missing (e.g. dev)
-  }
-
-  // 3. Prune backups older than 7 days
-  try {
-    const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const allFiles = await fsp.readdir(backupDir);
+    const dbFiles: Array<{ name: string; mtimeMs: number }> = [];
     for (const f of allFiles) {
       const fp = path.join(backupDir, f);
-      const st = await fsp.stat(fp).catch(() => null);
-      if (st && st.isFile() && st.mtimeMs < cutoffMs) {
+      if (/^uploads_.*\.tar\.gz$/i.test(f)) {
         await fsp.unlink(fp).catch(() => null);
+        continue;
       }
+      if (/^db_.*\.(sql|json)\.gz$/i.test(f)) {
+        const st = await fsp.stat(fp).catch(() => null);
+        if (st && st.isFile()) {
+          dbFiles.push({ name: f, mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+    dbFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of dbFiles.slice(2)) {
+      await fsp.unlink(path.join(backupDir, old.name)).catch(() => null);
     }
   } catch {
     // Ignore cleanup errors

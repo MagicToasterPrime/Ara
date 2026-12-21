@@ -46,47 +46,13 @@ main() {
   log_info "Mise à jour d'Ara dans : ${APP_DIR} (utilisateur : ${APP_USER})"
 
   # ----------------------------------------------------------------------------
-  # 1/5 — Sauvegarde automatique pré-update
+  # 1/5 — Nettoyage des sauvegardes automatiques et fichiers temporaires
   # ----------------------------------------------------------------------------
-  log_info "1/5 — Sauvegarde de sécurité pré-mise à jour..."
-  if [[ ! -x /usr/local/bin/ara-backup.sh ]] && [[ -f "${APP_DIR}/.env" ]]; then
-    log_info "Installation du script de sauvegarde quotidienne (/usr/local/bin/ara-backup.sh)..."
-    cat > /usr/local/bin/ara-backup.sh <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-APP_DIR="${APP_DIR}"
-APP_USER="${APP_USER}"
-BACKUP_DIR="\${APP_DIR}/storage/backups"
-mkdir -p "\${BACKUP_DIR}" "\${APP_DIR}/storage/uploads"
-set -a
-source "\${APP_DIR}/.env"
-set +a
-
-STAMP="\$(date +%Y%m%d_%H%M%S)"
-cd "\${APP_DIR}"
-docker compose exec -T postgres pg_dump -U "\${POSTGRES_USER:-ara}" "\${POSTGRES_DB:-ara}" | gzip > "\${BACKUP_DIR}/db_\${STAMP}.sql.gz"
-tar -czf "\${BACKUP_DIR}/uploads_\${STAMP}.tar.gz" -C "\${APP_DIR}/storage" uploads
-chmod 640 "\${BACKUP_DIR}/db_\${STAMP}.sql.gz" "\${BACKUP_DIR}/uploads_\${STAMP}.tar.gz"
-chown -R "\${APP_USER}:\${APP_USER}" "\${BACKUP_DIR}" || true
-find "\${BACKUP_DIR}" -type f -mtime +7 -delete
-EOF
-    chmod 700 /usr/local/bin/ara-backup.sh
-    cat > /etc/cron.d/ara-backup <<'EOF'
-30 3 * * * root /usr/local/bin/ara-backup.sh >> /var/log/ara-backup.log 2>&1
-EOF
-    chmod 644 /etc/cron.d/ara-backup
-    systemctl enable --now cron || true
-    log_ok "Cron de sauvegarde quotidienne (03h30) installé."
-  fi
-  if [[ -x /usr/local/bin/ara-backup.sh ]]; then
-    if /usr/local/bin/ara-backup.sh; then
-      log_ok "Sauvegarde effectuée."
-    else
-      log_warn "La sauvegarde pré-update a retourné un avertissement (poursuite de la mise à jour)."
-    fi
-  else
-    log_warn "Script /usr/local/bin/ara-backup.sh absent (.env manquant) — étape ignorée."
-  fi
+  log_info "1/5 — Nettoyage des sauvegardes automatiques et fichiers temporaires..."
+  rm -f /etc/cron.d/ara-backup /usr/local/bin/ara-backup.sh /var/log/ara-backup.log
+  rm -rf "${APP_DIR}/storage/backups/"* /tmp/ara-* 2>/dev/null || true
+  journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+  log_ok "Sauvegardes automatiques supprimées et espace temporaire nettoyé."
 
   # ----------------------------------------------------------------------------
   # 2/5 — Mise à jour Git depuis GitHub (.env et storage/ conservés)
