@@ -1281,29 +1281,40 @@ async function extractPdfCandidates(
             schemaPages.push(p.pageNumber);
           }
         }
-        for (const pNum of schemaPages) {
-          const prefix = path.join(workDir, `render-${pNum}`);
-          await execFileAsync(
-            "pdftoppm",
-            ["-png", "-r", "150", "-f", String(pNum), "-l", String(pNum), pdfPath, prefix],
-            { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 }
-          ).catch(() => null);
-          const rendered = (await fsp.readdir(workDir)).find((n) =>
-            n.startsWith(`render-${pNum}-`) && n.endsWith(".png")
-          );
-          if (rendered) {
-            const buf = await fsp.readFile(path.join(workDir, rendered));
-            const dims = parseImageDimensions(buf);
-            if (dims && analyzeImageVisualQuality(buf, dims).usable) {
-              candidates.push({
-                buffer: buf,
-                pageNumber: pNum,
-                ...pageMeta(pNum),
-                preferSchemaHint: true,
-              });
+        let schemaCursor = 0;
+        const schemaWorkers = Math.min(
+          Math.max(2, Math.min(4, Math.max(2, (os.cpus()?.length || 2) - 2))),
+          Math.max(1, schemaPages.length)
+        );
+        await Promise.all(
+          Array.from({ length: schemaWorkers }, async () => {
+            while (schemaCursor < schemaPages.length) {
+              const pNum = schemaPages[schemaCursor];
+              schemaCursor += 1;
+              const prefix = path.join(workDir, `render-${pNum}`);
+              await execFileAsync(
+                "pdftoppm",
+                ["-png", "-r", "150", "-f", String(pNum), "-l", String(pNum), pdfPath, prefix],
+                { timeout: 45_000, maxBuffer: 8 * 1024 * 1024 }
+              ).catch(() => null);
+              const rendered = (await fsp.readdir(workDir)).find((n) =>
+                n.startsWith(`render-${pNum}-`) && n.endsWith(".png")
+              );
+              if (rendered) {
+                const buf = await fsp.readFile(path.join(workDir, rendered));
+                const dims = parseImageDimensions(buf);
+                if (dims && analyzeImageVisualQuality(buf, dims).usable) {
+                  candidates.push({
+                    buffer: buf,
+                    pageNumber: pNum,
+                    ...pageMeta(pNum),
+                    preferSchemaHint: true,
+                  });
+                }
+              }
             }
-          }
-        }
+          })
+        );
       }
     } catch (err) {
       console.warn(

@@ -21,6 +21,8 @@ export interface OcclusionMask {
   wPercent: number;
   hPercent: number;
   label: string;
+  hint?: string;
+  explanation?: string;
 }
 
 export interface CustomQuizQuestion {

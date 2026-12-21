@@ -835,6 +835,24 @@ export default function RevisionsPage() {
                           </Link>
                         </div>
 
+                        {q.clinicalCase && (
+                          <div
+                            className="mb-3 border border-[#3D6B99]/40 bg-[#EEF4FA] px-3.5 py-2.5 text-xs text-ink"
+                            style={{ borderLeft: "3px solid #3D6B99" }}
+                          >
+                            <p className="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#3D6B99]">
+                              CAS CLINIQUE · ÉTAPE {q.clinicalCase.stepIndex}/
+                              {q.clinicalCase.totalSteps}
+                              {q.clinicalCase.stepTitle
+                                ? ` · ${q.clinicalCase.stepTitle}`
+                                : ""}
+                            </p>
+                            <p className="leading-relaxed text-ink">
+                              {q.clinicalCase.vignette}
+                            </p>
+                          </div>
+                        )}
+
                         <p className="mb-4 text-sm font-semibold leading-relaxed text-ink">
                           {q.prompt}
                         </p>
@@ -903,31 +921,48 @@ export default function RevisionsPage() {
                                 boxStyle = "border-ink bg-pinned text-ink";
                               }
 
+                              const optReason = q.optionExplanations?.[optIdx];
+                              const letter = String.fromCharCode(65 + optIdx);
+
                               return (
-                                <button
-                                  key={optIdx}
-                                  type="button"
-                                  disabled={isGraded}
-                                  onClick={() =>
-                                    q.type === "QCU"
-                                      ? handleSelectQCU(q.id, optIdx)
-                                      : handleToggleQCM(q.id, optIdx)
-                                  }
-                                  className={`flex w-full items-start gap-3 border p-3 text-left text-sm transition-colors ${boxStyle}`}
-                                >
-                                  <span
-                                    className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[10px] font-bold ${
-                                      isSelected
-                                        ? "border-ink bg-ink text-card"
-                                        : "border-border bg-card text-stone"
-                                    }`}
+                                <div key={optIdx} className="space-y-1">
+                                  <button
+                                    type="button"
+                                    disabled={isGraded}
+                                    onClick={() =>
+                                      q.type === "QCU"
+                                        ? handleSelectQCU(q.id, optIdx)
+                                        : handleToggleQCM(q.id, optIdx)
+                                    }
+                                    className={`flex w-full items-start gap-3 border p-3 text-left text-sm transition-colors ${boxStyle}`}
                                   >
-                                    {isSelected ? "✓" : String.fromCharCode(65 + optIdx)}
-                                  </span>
-                                  <span className="flex-1 leading-snug">
-                                    {opt}
-                                  </span>
-                                </button>
+                                    <span
+                                      className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[10px] font-bold ${
+                                        isSelected
+                                          ? "border-ink bg-ink text-card"
+                                          : "border-border bg-card text-stone"
+                                      }`}
+                                    >
+                                      {isSelected ? "✓" : letter}
+                                    </span>
+                                    <span className="flex-1 leading-snug">
+                                      {opt}
+                                    </span>
+                                  </button>
+                                  {isGraded && optReason && (
+                                    <p
+                                      className={`ml-2 border-l-2 pl-2.5 text-xs leading-snug ${
+                                        isExpected
+                                          ? "border-forest text-forest"
+                                          : isSelected
+                                          ? "border-carmine text-carmine"
+                                          : "border-border text-stone"
+                                      }`}
+                                    >
+                                      {letter} : {optReason}
+                                    </p>
+                                  )}
+                                </div>
                               );
                             })}
                           </div>

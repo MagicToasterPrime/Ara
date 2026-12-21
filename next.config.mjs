@@ -9,6 +9,7 @@ const nextConfig = {
       "mammoth",
       "jszip",
       "tesseract.js",
+      "sharp",
     ],
     serverActions: {
       bodySizeLimit: "2gb",
@@ -50,7 +51,7 @@ const nextConfig = {
   webpack: (config, { isServer }) => {
     if (isServer) {
       config.externals = config.externals || [];
-      config.externals.push("pdf-parse", "tesseract.js");
+      config.externals.push("pdf-parse", "tesseract.js", "sharp");
     }
     config.resolve = config.resolve || {};
     config.resolve.alias = {

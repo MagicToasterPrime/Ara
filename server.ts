@@ -2,6 +2,7 @@ import http from "node:http";
 import next from "next";
 import { Server as SocketIOServer } from "socket.io";
 import { prisma } from "./src/lib/prisma";
+import { tickActiveAzureBatchRuns } from "./src/lib/azure-night-pipeline";
 import { getParisHour } from "./src/lib/ollama";
 import {
   getLocalDateKey,
@@ -24,10 +25,22 @@ const port = Number.parseInt(process.env.PORT || "3000", 10);
 const globalForSocket = globalThis as typeof globalThis & {
   __araSocketIo?: SocketIOServer;
   __araNightlyWorkerStarted?: boolean;
+  __araNightlyTickInFlight?: boolean;
   __araDailyQuizSchedulerStarted?: boolean;
   __araDailyQuizRunning?: boolean;
   __araLastForced6AmDateKey?: string;
+  __araProcessHandlersAttached?: boolean;
 };
+
+if (!globalForSocket.__araProcessHandlersAttached) {
+  globalForSocket.__araProcessHandlersAttached = true;
+  process.on("unhandledRejection", (reason) => {
+    console.error("[Ara] Unhandled promise rejection:", reason);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[Ara] Uncaught exception:", err);
+  });
+}
 
 const app = next({ dev, hostname, port });
 const handler = app.getRequestHandler();
@@ -44,6 +57,19 @@ function emitWhiteboardPresence(io: SocketIOServer, whiteboardId: string) {
 app.prepare().then(() => {
   const httpServer = http.createServer((req, res) => {
     res.removeHeader("X-Powered-By");
+    if (req.method === "GET" && (req.url === "/api/healthz" || req.url?.startsWith("/api/healthz?"))) {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          uptimeSeconds: Math.round(process.uptime()),
+          rssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+        })
+      );
+      return;
+    }
     res.setHeader(
       "X-Robots-Tag",
       "noindex, nofollow, noarchive, nosnippet, noimageindex"
@@ -269,6 +295,8 @@ app.prepare().then(() => {
       globalForSocket.__araNightlyWorkerStarted = true;
 
       const checkBackgroundGeneration = async () => {
+        if (globalForSocket.__araNightlyTickInFlight) return;
+        globalForSocket.__araNightlyTickInFlight = true;
         try {
           const settings = await getSystemSettings();
           const hour = getParisHour();
@@ -288,8 +316,16 @@ app.prepare().then(() => {
               );
             }
           }
+          if (process.env.ENABLE_NIGHT_GENERATION === "true") {
+            const advanced = await tickActiveAzureBatchRuns();
+            if (advanced > 0) {
+              console.log(`[AzureNightBatch] ${advanced} lot(s) Batch progressé(s).`);
+            }
+          }
         } catch (err) {
           console.warn("[NightlyStudio] Background tick warning:", err);
+        } finally {
+          globalForSocket.__araNightlyTickInFlight = false;
         }
       };
 

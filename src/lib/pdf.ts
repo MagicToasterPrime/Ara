@@ -120,6 +120,9 @@ export async function extractPdfPages(
       pagerender: async (pageData: PdfPageData) => {
         currentIndex += 1;
         const pageNum = currentIndex;
+        if (pageNum % 4 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
         const textContent = await pageData.getTextContent();
 
         interface ReconstructedLine {

@@ -399,5 +399,89 @@ model RevisionCalendarPrefs {
   updatedAt             DateTime @default(now())
 }
 
+model CourseVisualAsset {
+  id                   String   @id @default(cuid())
+  documentId           String
+  pageNumber           Int
+  fileName             String
+  imageUrl             String
+  mimeType             String   @default("image/webp")
+  width                Int
+  height               Int
+  byteSize             Int
+  md5Hash              String
+  dHash64              String
+  assetType            String   @default("unqualified")
+  caption              String   @default("")
+  isOcclusionCandidate Boolean  @default(false)
+  rawTextBoxesJson     String   @default("[]")
+  qualifiedByModel     String?
+  createdAt            DateTime @default(now())
+
+  @@index([documentId, pageNumber])
+}
+
+model CourseOcclusionSchema {
+  id                String   @id @default(cuid())
+  documentId        String
+  ueId              String?
+  assetId           String
+  pageNumber        Int
+  title             String
+  imageUrl          String
+  masksJson         String
+  globalExplanation String   @default("")
+  createdAt         DateTime @default(now())
+
+  @@index([documentId])
+  @@index([ueId])
+}
+
+model NightBatchRun {
+  id                            String    @id @default(cuid())
+  provider                      String
+  scope                         String
+  targetUeId                    String?
+  targetDocIdsJson              String    @default("[]")
+  status                        String    @default("RUNNING")
+  azureBatchesJson              String    @default("[]")
+  fallbackStandardOnBatchError  Boolean   @default(true)
+  totalDocs                     Int       @default(0)
+  completedDocs                 Int       @default(0)
+  skippedDocs                   Int       @default(0)
+  failedDocs                    Int       @default(0)
+  promptTokens                  Int       @default(0)
+  cachedTokens                  Int       @default(0)
+  completionTokens              Int       @default(0)
+  estimatedCostUsd              Float     @default(0)
+  actualCostUsd                 Float     @default(0)
+  errorSummary                  String?
+  startedAt                     DateTime  @default(now())
+  completedAt                   DateTime?
+
+  @@index([status, startedAt])
+}
+
+model NightDocumentJob {
+  id               String   @id @default(cuid())
+  runId            String
+  documentId       String
+  fileSha256       String
+  pipelineVersion  String   @default("LUNA_V1")
+  mode             String
+  stage            String   @default("PENDING")
+  checkpointJson   String   @default("{}")
+  promptTokens     Int      @default(0)
+  cachedTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  costUsd          Float    @default(0)
+  lastError        String?
+  updatedAt        DateTime @default(now())
+
+  @@index([runId])
+  @@index([documentId, fileSha256, pipelineVersion])
+}
+
+
 
 

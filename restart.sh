@@ -134,7 +134,9 @@ main() {
     local ARA_RETRIES=30
     local ARA_OK=false
     while [[ "${ARA_RETRIES}" -gt 0 ]]; do
-      if systemctl is-active --quiet ara && curl -sf -o /dev/null "http://127.0.0.1:${APP_PORT}/login"; then
+      if systemctl is-active --quiet ara \
+        && curl -sf -o /dev/null "http://127.0.0.1:${APP_PORT}/api/healthz" \
+        && curl -sf -o /dev/null "http://127.0.0.1:${APP_PORT}/login"; then
         ARA_OK=true
         break
       fi
@@ -176,6 +178,18 @@ main() {
   echo "    - Ollama     : ${OLLAMA_STATUS}"
   echo "    - Ara        : ${ARA_STATUS}"
   echo "    - Caddy      : ${CADDY_STATUS}"
+  echo "======================================================================"
+  echo "  DIAGNOSTIC RAPIDE"
+  echo "    - CPU / Load : $(uptime | sed 's/.*load average:/load average:/')"
+  free -h | awk '/^Mem:|^Swap:/ {printf "    - %-10s : %s / %s (libre/dispo: %s)\n", $1, $3, $2, $7}' || true
+  local OOM_COUNT
+  OOM_COUNT="$(dmesg 2>/dev/null | grep -icE 'out of memory|killed process' || echo 0)"
+  if [[ "${OOM_COUNT:-0}" -gt 0 ]]; then
+    echo "    - OOM dmesg  : ${OOM_COUNT} événement(s) détecté(s) :"
+    dmesg 2>/dev/null | grep -iE 'out of memory|killed process' | tail -n 3 | sed 's/^/      /' || true
+  else
+    echo "    - OOM dmesg  : aucun événement détecté"
+  fi
   echo "======================================================================"
 
   exit "${HAS_ERROR}"

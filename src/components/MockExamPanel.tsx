@@ -297,6 +297,24 @@ export function MockExamPanel({
                 </span>
               </div>
 
+              {q.clinicalCase && (
+                <div
+                  className="mb-3 border border-[#3D6B99]/40 bg-[#EEF4FA] px-3.5 py-2.5 text-xs text-ink"
+                  style={{ borderLeft: "3px solid #3D6B99" }}
+                >
+                  <p className="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#3D6B99]">
+                    CAS CLINIQUE · ÉTAPE {q.clinicalCase.stepIndex}/
+                    {q.clinicalCase.totalSteps}
+                    {q.clinicalCase.stepTitle
+                      ? ` · ${q.clinicalCase.stepTitle}`
+                      : ""}
+                  </p>
+                  <p className="leading-relaxed text-ink">
+                    {q.clinicalCase.vignette}
+                  </p>
+                </div>
+              )}
+
               <p className="mb-4 text-sm font-semibold leading-relaxed text-ink">
                 {q.prompt}
               </p>
@@ -679,13 +697,30 @@ export function MockExamPanel({
                     </div>
                   )}
                   {q.options && q.correctIndices && (
-                    <p className="mt-2 font-mono text-xs text-forest">
-                      Réponse attendue :{" "}
-                      {q.correctIndices
-                        .map((i) => q.options?.[i])
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
+                    <div className="mt-2 space-y-1">
+                      <p className="font-mono text-xs text-forest">
+                        Réponse attendue :{" "}
+                        {q.correctIndices
+                          .map((i) => q.options?.[i])
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </p>
+                      {q.optionExplanations &&
+                        q.optionExplanations.some((r) => Boolean(r)) && (
+                          <ul className="space-y-0.5 pl-3 text-[11px] text-stone">
+                            {q.optionExplanations.map((reason, oIdx) =>
+                              reason ? (
+                                <li key={oIdx}>
+                                  <span className="font-mono font-bold text-ink">
+                                    {String.fromCharCode(65 + oIdx)} :
+                                  </span>{" "}
+                                  {reason}
+                                </li>
+                              ) : null
+                            )}
+                          </ul>
+                        )}
+                    </div>
                   )}
                   {q.correctAnswer && (
                     <p className="mt-2 font-mono text-xs text-forest">

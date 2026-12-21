@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
-import { ensureStudioSchema, type StudioArtifactContent } from "@/lib/studio";
+import {
+  ensureStudioSchema,
+  invalidateStudioArtifactCache,
+  type StudioArtifactContent,
+} from "@/lib/studio";
 
 export async function PATCH(
   req: Request,
@@ -67,6 +71,7 @@ export async function PATCH(
     },
   });
 
+  invalidateStudioArtifactCache(params.id);
   return NextResponse.json({ artifact });
 }
 
@@ -97,5 +102,6 @@ export async function DELETE(
   }
 
   await prisma.studyArtifact.delete({ where: { id: params.id } });
+  invalidateStudioArtifactCache(params.id);
   return NextResponse.json({ deleted: true });
 }

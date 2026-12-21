@@ -23,6 +23,7 @@ import {
   InteractiveOcclusionPlayer,
   QuestionVisualFigure,
 } from "@/components/InteractiveOcclusionPlayer";
+import { MermaidDiagramBlock } from "@/components/MermaidDiagramBlock";
 import {
   buildAnkiTsvExport,
   buildFlashcardKey,
@@ -41,7 +42,7 @@ import type {
   SummaryPayload,
 } from "@/lib/studio";
 
-const OPTION_LETTERS = ["A", "B", "C", "D"];
+const OPTION_LETTERS = ["A", "B", "C", "D", "E"];
 
 function escapeHtml(str: string): string {
   return str
@@ -78,6 +79,62 @@ function renderFormattedText(text: string): ReactNode {
     }
     return <Fragment key={idx}>{part}</Fragment>;
   });
+}
+
+function renderMarkdownBlocks(text: string): ReactNode {
+  // Split out standalone/inline markdown image tokens ![caption](url) cleanly
+  const segments = text.split(/(!\[[^\]]*\]\([^)]+\))/g);
+  return (
+    <div className="space-y-2.5">
+      {segments.map((seg, idx) => {
+        const imgMatch = seg.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        if (imgMatch) {
+          return (
+            <QuestionVisualFigure
+              key={`img-${idx}`}
+              imageUrl={imgMatch[2]}
+              caption={imgMatch[1] || undefined}
+            />
+          );
+        }
+        const trimmed = seg.trim();
+        if (!trimmed) return null;
+        return (
+          <p key={`txt-${idx}`} className="text-xs leading-relaxed text-ink">
+            {renderFormattedText(trimmed)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function getCalloutTheme(type?: string): {
+  className: string;
+  borderLeftColor: string;
+} {
+  switch (type) {
+    case "CRITICAL_DATA":
+      return {
+        className: "border border-[#C83E4D]/50 bg-[#FDF2F3] px-3.5 py-2.5 text-xs text-ink",
+        borderLeftColor: "#C83E4D",
+      };
+    case "DIFF_DIAG":
+      return {
+        className: "border border-[#3D6B99]/50 bg-[#EEF4FA] px-3.5 py-2.5 text-xs text-ink",
+        borderLeftColor: "#3D6B99",
+      };
+    case "SPECIES_NUANCE":
+      return {
+        className: "border border-forest/50 bg-[#F1F8F3] px-3.5 py-2.5 text-xs text-ink",
+        borderLeftColor: "#2D6A4F",
+      };
+    default:
+      return {
+        className: "border border-amber/40 bg-[#FEF9E7] px-3.5 py-2.5 text-xs text-ink",
+        borderLeftColor: "#D99B26",
+      };
+  }
 }
 
 function buildPrintableSummaryHtml(title: string, summary: SummaryPayload): string {
@@ -1084,10 +1141,21 @@ export function StudioArtifactViewer({
                 compact ? "min-h-[180px]" : "min-h-[240px]"
               } ${flipped ? "bg-pinned" : "bg-paper"}`}
             >
-              <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-stone">
-                <span className="font-bold text-ink">
-                  {safeCardIdx + 1}/{visibleCards.length}
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-stone">
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-ink">
+                    {safeCardIdx + 1}/{visibleCards.length}
+                  </span>
+                  {currentCard.cardFormat && (
+                    <span className="border border-border bg-card px-1.5 py-0.5 text-[9px] font-semibold uppercase text-ink">
+                      {currentCard.cardFormat === "IMAGE_OCCLUSION"
+                        ? "Schéma"
+                        : currentCard.cardFormat === "VISUAL_RECOGNITION"
+                        ? "Visuelle"
+                        : "Atomique"}
+                    </span>
+                  )}
+                </div>
                 <span className="uppercase">
                   {currentCard.tag} · {currentCard.fileName} (P.
                   {currentCard.pageNumber})
@@ -1095,15 +1163,34 @@ export function StudioArtifactViewer({
               </div>
 
               <div className="my-5 flex flex-1 flex-col items-center justify-center text-center">
-                {currentCard.imageUrl && (
-                  <div className="mb-3 w-full" onClick={(e) => e.stopPropagation()}>
-                    <QuestionVisualFigure
+                {currentCard.imageUrl &&
+                currentCard.occlusionMasks &&
+                currentCard.occlusionMasks.length > 0 ? (
+                  <div
+                    className="mb-3 w-full text-left"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <InteractiveOcclusionPlayer
+                      questionId={`fc-${safeCardIdx}-${currentCard.pageNumber}`}
                       imageUrl={currentCard.imageUrl}
-                      spoilerMasks={currentCard.spoilerMasks}
-                      revealSpoilers={flipped}
-                      compact
+                      masks={currentCard.occlusionMasks}
+                      defaultMode="GUESS_ONE"
+                      showWordBank={false}
+                      showCorrection={flipped}
+                      onChange={() => {}}
                     />
                   </div>
+                ) : (
+                  currentCard.imageUrl && (
+                    <div className="mb-3 w-full" onClick={(e) => e.stopPropagation()}>
+                      <QuestionVisualFigure
+                        imageUrl={currentCard.imageUrl}
+                        spoilerMasks={currentCard.spoilerMasks}
+                        revealSpoilers={flipped}
+                        compact
+                      />
+                    </div>
+                  )
                 )}
                 <p
                   className={`leading-relaxed text-ink ${
@@ -1116,6 +1203,11 @@ export function StudioArtifactViewer({
                     ? renderFormattedText(currentCard.back)
                     : currentCard.front}
                 </p>
+                {!flipped && currentCard.hint && (
+                  <p className="mt-2 font-mono text-[10px] text-stone">
+                    Indice : {currentCard.hint}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between font-mono text-[11px] text-stone">
@@ -1516,6 +1608,24 @@ export function StudioArtifactViewer({
                   </span>
                 </div>
 
+                {q.clinicalCase && (
+                  <div
+                    className="mb-3 border border-[#3D6B99]/40 bg-[#EEF4FA] px-3.5 py-2.5 text-xs text-ink"
+                    style={{ borderLeft: "3px solid #3D6B99" }}
+                  >
+                    <p className="mb-1 font-mono text-[10px] font-bold uppercase tracking-wider text-[#3D6B99]">
+                      CAS CLINIQUE · ÉTAPE {q.clinicalCase.stepIndex}/
+                      {q.clinicalCase.totalSteps}
+                      {q.clinicalCase.stepTitle
+                        ? ` · ${q.clinicalCase.stepTitle}`
+                        : ""}
+                    </p>
+                    <p className="leading-relaxed text-ink">
+                      {renderFormattedText(q.clinicalCase.vignette)}
+                    </p>
+                  </div>
+                )}
+
                 <p className="mb-3 text-sm font-semibold leading-snug text-ink">
                   {q.prompt}
                 </p>
@@ -1564,45 +1674,60 @@ export function StudioArtifactViewer({
                       const expected = q.correctIndices?.includes(optIdx);
                       const letter = OPTION_LETTERS[optIdx] || String(optIdx + 1);
 
+                      const optReason = q.optionExplanations?.[optIdx];
                       return (
-                        <button
-                          key={optIdx}
-                          type="button"
-                          disabled={quizSubmitted}
-                          onClick={() => {
-                            if (q.type === "QCU") {
-                              setQuizAnswers((p) => ({
-                                ...p,
-                                [q.id]: [optIdx],
-                              }));
-                            } else {
-                              const next = active
-                                ? sel.filter((i) => i !== optIdx)
-                                : [...sel, optIdx];
-                              setQuizAnswers((p) => ({ ...p, [q.id]: next }));
-                            }
-                          }}
-                          className={`flex w-full items-center gap-3 border px-3 py-2.5 text-left text-xs transition-colors ${
-                            quizSubmitted && expected
-                              ? "border-forest bg-forest/10 font-semibold text-ink"
-                              : quizSubmitted && active && !expected
-                              ? "border-carmine bg-carmine/10 text-carmine"
-                              : active
-                              ? "border-ink bg-pinned font-semibold text-ink"
-                              : "border-border bg-card text-ink hover:border-ink/60"
-                          }`}
-                        >
-                          <span
-                            className={`inline-flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[10px] font-bold ${
-                              active
-                                ? "border-ink bg-ink text-card"
-                                : "border-border bg-paper text-stone"
+                        <div key={optIdx} className="space-y-1">
+                          <button
+                            type="button"
+                            disabled={quizSubmitted}
+                            onClick={() => {
+                              if (q.type === "QCU") {
+                                setQuizAnswers((p) => ({
+                                  ...p,
+                                  [q.id]: [optIdx],
+                                }));
+                              } else {
+                                const next = active
+                                  ? sel.filter((i) => i !== optIdx)
+                                  : [...sel, optIdx];
+                                setQuizAnswers((p) => ({ ...p, [q.id]: next }));
+                              }
+                            }}
+                            className={`flex w-full items-center gap-3 border px-3 py-2.5 text-left text-xs transition-colors ${
+                              quizSubmitted && expected
+                                ? "border-forest bg-forest/10 font-semibold text-ink"
+                                : quizSubmitted && active && !expected
+                                ? "border-carmine bg-carmine/10 text-carmine"
+                                : active
+                                ? "border-ink bg-pinned font-semibold text-ink"
+                                : "border-border bg-card text-ink hover:border-ink/60"
                             }`}
                           >
-                            {letter}
-                          </span>
-                          <span className="flex-1">{opt}</span>
-                        </button>
+                            <span
+                              className={`inline-flex h-5 w-5 shrink-0 items-center justify-center border font-mono text-[10px] font-bold ${
+                                active
+                                  ? "border-ink bg-ink text-card"
+                                  : "border-border bg-paper text-stone"
+                              }`}
+                            >
+                              {letter}
+                            </span>
+                            <span className="flex-1">{opt}</span>
+                          </button>
+                          {quizSubmitted && optReason && (
+                            <p
+                              className={`ml-2 border-l-2 pl-2.5 text-[11px] leading-snug ${
+                                expected
+                                  ? "border-forest text-forest"
+                                  : active
+                                  ? "border-carmine text-carmine"
+                                  : "border-border text-stone"
+                              }`}
+                            >
+                              {letter} : {renderFormattedText(optReason)}
+                            </p>
+                          )}
+                        </div>
                       );
                     })}
                   </div>
@@ -2064,38 +2189,37 @@ export function StudioArtifactViewer({
                           <span>{sub.title}</span>
                         </h5>
 
-                        {sub.intro && (
-                          <p className="text-xs leading-relaxed text-ink">
-                            {renderFormattedText(sub.intro)}
-                          </p>
-                        )}
+                        {sub.intro && renderMarkdownBlocks(sub.intro)}
 
                         {sub.callouts &&
-                          sub.callouts.map((c, cIdx) => (
-                            <div
-                              key={cIdx}
-                              className="border border-amber/40 bg-[#FEF9E7] px-3.5 py-2.5 text-xs text-ink"
-                              style={{ borderLeft: "3px solid #D99B26" }}
-                            >
-                              <p className="mb-1 font-bold text-ink">
-                                {c.icon || "💡"} {c.title} :
-                              </p>
-                              {c.text && (
-                                <p className="leading-relaxed">
-                                  {renderFormattedText(c.text)}
+                          sub.callouts.map((c, cIdx) => {
+                            const theme = getCalloutTheme(c.type);
+                            return (
+                              <div
+                                key={cIdx}
+                                className={theme.className}
+                                style={{ borderLeft: `3px solid ${theme.borderLeftColor}` }}
+                              >
+                                <p className="mb-1 font-bold text-ink">
+                                  {c.icon || "💡"} {c.title} :
                                 </p>
-                              )}
-                              {c.items && c.items.length > 0 && (
-                                <ol className="mt-1 list-decimal space-y-1 pl-4">
-                                  {c.items.map((it, itIdx) => (
-                                    <li key={itIdx} className="leading-relaxed">
-                                      {renderFormattedText(it)}
-                                    </li>
-                                  ))}
-                                </ol>
-                              )}
-                            </div>
-                          ))}
+                                {c.text && (
+                                  <p className="leading-relaxed">
+                                    {renderFormattedText(c.text)}
+                                  </p>
+                                )}
+                                {c.items && c.items.length > 0 && (
+                                  <ol className="mt-1 list-decimal space-y-1 pl-4">
+                                    {c.items.map((it, itIdx) => (
+                                      <li key={itIdx} className="leading-relaxed">
+                                        {renderFormattedText(it)}
+                                      </li>
+                                    ))}
+                                  </ol>
+                                )}
+                              </div>
+                            );
+                          })}
 
                         {sub.bullets && sub.bullets.length > 0 && (
                           <ul className="list-disc space-y-1.5 pl-5 text-xs text-ink">
@@ -2161,14 +2285,37 @@ export function StudioArtifactViewer({
                               </table>
                             </div>
                           )}
+
+                        {sub.figures && sub.figures.length > 0 && (
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            {sub.figures.map((fig, fIdx) => (
+                              <div key={`${fig.imageUrl}-${fIdx}`} className="space-y-1">
+                                <QuestionVisualFigure
+                                  imageUrl={fig.imageUrl}
+                                  caption={
+                                    fig.pageNumber
+                                      ? `${fig.caption} (P.${fig.pageNumber})`
+                                      : fig.caption
+                                  }
+                                  compact
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {sub.mermaid?.code && (
+                          <MermaidDiagramBlock
+                            title={sub.mermaid.title}
+                            code={sub.mermaid.code}
+                          />
+                        )}
                       </div>
                     ))}
                   </div>
                 ) : (
                   <div className="space-y-2">
-                    <p className="text-xs leading-relaxed text-ink">
-                      {renderFormattedText(sec.content)}
-                    </p>
+                    {renderMarkdownBlocks(sec.content)}
                     {sec.keyPoints && sec.keyPoints.length > 0 && (
                       <ul className="list-disc space-y-1 pl-4 text-xs text-ink">
                         {sec.keyPoints.map((kp, kIdx) => (

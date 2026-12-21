@@ -129,49 +129,110 @@ export async function extractPdfTextViaOcr(
     const pdfPath = path.join(workDir, "input.pdf");
     await fsp.writeFile(pdfPath, buffer);
 
-    await execFileAsync(
-      "pdftoppm",
-      [
-        "-png",
-        "-gray",
-        "-r",
-        "180",
-        "-f",
-        "1",
-        "-l",
-        String(safeMaxPages),
-        pdfPath,
-        path.join(workDir, "page"),
-      ],
-      { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
-    );
+    const cores = Math.max(1, os.cpus()?.length || 2);
+    const renderWorkers =
+      safeMaxPages > 12 ? Math.min(4, Math.max(1, cores - 1)) : 1;
 
-    const entries = await fsp.readdir(workDir);
-    const pngFiles = entries
-      .filter((name) => /^page-\d+\.png$/i.test(name))
-      .sort((a, b) => {
-        const na = Number.parseInt(a.replace(/\D+/g, ""), 10) || 0;
-        const nb = Number.parseInt(b.replace(/\D+/g, ""), 10) || 0;
-        return na - nb;
-      });
+    const pageEntries: Array<{ pageNumber: number; file: string }> = [];
+    if (renderWorkers <= 1) {
+      await execFileAsync(
+        "pdftoppm",
+        [
+          "-png",
+          "-gray",
+          "-r",
+          "180",
+          "-f",
+          "1",
+          "-l",
+          String(safeMaxPages),
+          pdfPath,
+          path.join(workDir, "page"),
+        ],
+        { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      const entries = await fsp.readdir(workDir);
+      for (const name of entries) {
+        const m = /^page-(\d+)\.png$/i.exec(name);
+        if (m) {
+          pageEntries.push({
+            pageNumber: Number.parseInt(m[1], 10) || 1,
+            file: name,
+          });
+        }
+      }
+    } else {
+      const span = Math.ceil(safeMaxPages / renderWorkers);
+      const ranges: Array<{ idx: number; start: number; end: number }> = [];
+      for (let c = 0; c < renderWorkers; c += 1) {
+        const start = c * span + 1;
+        if (start > safeMaxPages) break;
+        const end = Math.min(safeMaxPages, start + span - 1);
+        ranges.push({ idx: c, start, end });
+      }
+      await Promise.all(
+        ranges.map((r) =>
+          execFileAsync(
+            "pdftoppm",
+            [
+              "-png",
+              "-gray",
+              "-r",
+              "180",
+              "-f",
+              String(r.start),
+              "-l",
+              String(r.end),
+              pdfPath,
+              path.join(workDir, `p${r.start}`),
+            ],
+            { timeout: 240_000, maxBuffer: 16 * 1024 * 1024 }
+          )
+        )
+      );
+      const entries = await fsp.readdir(workDir);
+      for (const r of ranges) {
+        const chunkFiles = entries
+          .filter((name) => new RegExp(`^p${r.start}-\\d+\\.png$`, "i").test(name))
+          .sort((a, b) => {
+            const na = Number.parseInt(a.split("-").pop() || "0", 10) || 0;
+            const nb = Number.parseInt(b.split("-").pop() || "0", 10) || 0;
+            return na - nb;
+          });
+        for (let localIdx = 0; localIdx < chunkFiles.length; localIdx += 1) {
+          const suffixNum =
+            Number.parseInt(chunkFiles[localIdx].split("-").pop() || "0", 10) || 0;
+          const resolvedPageNum =
+            suffixNum >= r.start && suffixNum <= r.end
+              ? suffixNum
+              : r.start + localIdx;
+          pageEntries.push({
+            pageNumber: resolvedPageNum,
+            file: chunkFiles[localIdx],
+          });
+        }
+      }
+    }
+
+    pageEntries.sort((a, b) => a.pageNumber - b.pageNumber);
 
     const pageResults: Array<OcrExtractedPage | null> = new Array(
-      pngFiles.length
+      pageEntries.length
     ).fill(null);
 
     let cursor = 0;
-    const workerCount = Math.min(3, pngFiles.length);
+    const workerCount = Math.min(
+      Math.max(2, Math.min(6, Math.max(2, cores - 1))),
+      Math.max(1, pageEntries.length)
+    );
+    const tesseractEnv = { ...process.env, OMP_THREAD_LIMIT: "1" };
 
     await Promise.all(
       Array.from({ length: workerCount }, async () => {
-        while (cursor < pngFiles.length) {
+        while (cursor < pageEntries.length) {
           const i = cursor;
           cursor += 1;
-          const file = pngFiles[i];
-          const pageNumMatch = file.match(/(\d+)/);
-          const pageNumber = pageNumMatch
-            ? Number.parseInt(pageNumMatch[1], 10)
-            : i + 1;
+          const { file, pageNumber } = pageEntries[i];
           const imgPath = path.join(workDir, file);
 
           let ocrRaw = "";
@@ -185,7 +246,11 @@ export async function extractPdfTextViaOcr(
                 const res = await execFileAsync(
                   "tesseract",
                   [imgPath, "stdout", "-l", attempt.lang, "--psm", attempt.psm],
-                  { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 }
+                  {
+                    timeout: 60_000,
+                    maxBuffer: 8 * 1024 * 1024,
+                    env: tesseractEnv,
+                  }
                 );
                 if (countAlnumChars(res.stdout || "") >= 12) {
                   ocrRaw = res.stdout || "";

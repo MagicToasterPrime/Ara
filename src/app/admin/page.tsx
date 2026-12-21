@@ -35,6 +35,7 @@ import {
   UserX,
   Zap,
 } from "lucide-react";
+import { AdminNightBatchPanel } from "@/components/AdminNightBatchPanel";
 import { AppShell } from "@/components/AppShell";
 import { BulkUeImportModal } from "@/components/BulkUeImportModal";
 import {
@@ -50,10 +51,12 @@ import {
   type ClassLevel,
 } from "@/lib/class-levels";
 import type { ContentIssueReportItem } from "@/lib/content-reports";
+import type { GeminiFreeStatus } from "@/lib/gemini-free";
 import type { SharedDailyQuizTodayStatus } from "@/lib/revisions";
 import type { BackgroundQueueSnapshot, IndexingQueueItem } from "@/lib/studio";
 import type { SystemErrorLogEntry } from "@/lib/system-logger";
 import type {
+  GeminiFallbackMode,
   SiteAnnouncementType,
   SystemSettings,
 } from "@/lib/system-settings";
@@ -86,6 +89,7 @@ interface HealthData {
     embedModel: string;
     error?: string;
   };
+  gemini?: GeminiFreeStatus;
   storage: {
     uploadDir: string;
     fileCount: number;
@@ -132,6 +136,8 @@ interface HealthData {
       hasPdftoppm: boolean;
       hasTesseract: boolean;
     };
+    ollamaConcurrency?: number;
+    ollamaActiveSlots?: number;
   };
   backups?: BackupStatus;
   recentErrors?: SystemErrorLogEntry[];
@@ -237,8 +243,13 @@ export default function AdminPage() {
     | "USER_AI"
     | "ANNOUNCEMENT"
     | "INVITE_CODE"
+    | "GEMINI_FALLBACK"
     | null
   >(null);
+  const [geminiStatus, setGeminiStatus] = useState<GeminiFreeStatus | null>(
+    null
+  );
+  const queueFetchInFlightRef = useRef(false);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [announcementType, setAnnouncementType] =
@@ -300,12 +311,15 @@ export default function AdminPage() {
   );
 
   const fetchQueue = useCallback(async () => {
+    if (queueFetchInFlightRef.current) return;
+    queueFetchInFlightRef.current = true;
     try {
       const qRes = await fetch("/api/system/queue", { cache: "no-store" });
       if (qRes.ok) {
         const qData = (await qRes.json()) as {
           queue?: BackgroundQueueSnapshot;
           dailyQuiz?: SharedDailyQuizTodayStatus;
+          gemini?: GeminiFreeStatus;
         };
         if (qData.queue) {
           setQueue(qData.queue);
@@ -314,9 +328,14 @@ export default function AdminPage() {
         if (qData.dailyQuiz) {
           setDailyQuizStatus(qData.dailyQuiz);
         }
+        if (qData.gemini) {
+          setGeminiStatus(qData.gemini);
+        }
       }
     } catch {
       // Ignore transient polling failures
+    } finally {
+      queueFetchInFlightRef.current = false;
     }
   }, [syncSettingsDrafts]);
 
@@ -330,6 +349,9 @@ export default function AdminPage() {
       if (hRes.ok) {
         const hData = (await hRes.json()) as HealthData;
         setHealth(hData);
+        if (hData.gemini) {
+          setGeminiStatus(hData.gemini);
+        }
         if (hData.users?.length && !roleUserId) {
           setRoleUserId(hData.users[0].id);
         }
@@ -345,6 +367,7 @@ export default function AdminPage() {
         const qData = (await qRes.json()) as {
           queue?: BackgroundQueueSnapshot;
           dailyQuiz?: SharedDailyQuizTodayStatus;
+          gemini?: GeminiFreeStatus;
         };
         if (qData.queue) {
           setQueue(qData.queue);
@@ -352,6 +375,9 @@ export default function AdminPage() {
         }
         if (qData.dailyQuiz) {
           setDailyQuizStatus(qData.dailyQuiz);
+        }
+        if (qData.gemini) {
+          setGeminiStatus(qData.gemini);
         }
       }
     } finally {
@@ -391,8 +417,9 @@ export default function AdminPage() {
     const shouldPoll = running || (isContinuous24h && hasPendingWork);
     if (!shouldPoll) return;
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       void fetchQueue();
-    }, running ? 3000 : 5000);
+    }, running ? 5000 : 10000);
     return () => {
       clearInterval(interval);
     };
@@ -501,6 +528,46 @@ export default function AdminPage() {
       if (data.notice) {
         setQueueNotice(data.notice);
       }
+    } finally {
+      setSettingsBusy(null);
+    }
+  }
+
+  async function handleUpdateGeminiFallback(patch: {
+    enabled?: boolean;
+    mode?: GeminiFallbackMode;
+  }) {
+    setSettingsBusy("GEMINI_FALLBACK");
+    setQueueError(null);
+    setQueueNotice(null);
+    try {
+      const res = await fetch("/api/system/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UPDATE_GEMINI_FALLBACK",
+          ...(typeof patch.enabled === "boolean"
+            ? { enabled: patch.enabled }
+            : {}),
+          ...(patch.mode ? { mode: patch.mode } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        queue?: BackgroundQueueSnapshot;
+        gemini?: GeminiFreeStatus;
+        notice?: string;
+        message?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setQueueError(
+          data.message || data.error || "Erreur lors de la mise à jour Gemini."
+        );
+        return;
+      }
+      if (data.queue) setQueue(data.queue);
+      if (data.gemini) setGeminiStatus(data.gemini);
+      if (data.notice) setQueueNotice(data.notice);
     } finally {
       setSettingsBusy(null);
     }
@@ -1456,6 +1523,144 @@ export default function AdminPage() {
                 </div>
               )}
 
+              {queue && (() => {
+                const effGemini = geminiStatus || health?.gemini || null;
+                const gemEnabled = Boolean(queue.settings.geminiFallbackEnabled);
+                const gemMode: GeminiFallbackMode =
+                  queue.settings.geminiFallbackMode || "FALLBACK_ONLY";
+                const gemConfigured = Boolean(effGemini?.configured);
+                const gemEnvOn = effGemini?.envEnabled !== false;
+                return (
+                  <div
+                    className="border border-border bg-card p-4"
+                    style={{
+                      borderTop: `3px solid ${
+                        gemConfigured && gemEnabled && gemEnvOn
+                          ? "#3D6B99"
+                          : "#DCDAD3"
+                      }`,
+                    }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold uppercase tracking-wider text-ink">
+                        <Zap className="h-3.5 w-3.5 text-[#3D6B99]" />
+                        <span>FALLBACK GEMINI (API GRATUITE)</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`border px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider ${
+                            gemConfigured && gemEnvOn
+                              ? "border-forest/50 bg-forest/10 text-forest"
+                              : "border-amber/60 bg-amber/10 text-amber"
+                          }`}
+                        >
+                          {gemConfigured
+                            ? gemEnvOn
+                              ? `CLÉ CONFIGURÉE (${effGemini?.keyCount ?? 1})`
+                              : "BLOQUÉ (.ENV)"
+                            : "CLÉ ABSENTE (.ENV)"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={settingsBusy !== null}
+                          onClick={() =>
+                            void handleUpdateGeminiFallback({
+                              enabled: !gemEnabled,
+                            })
+                          }
+                          className={`inline-flex items-center gap-1 border px-3 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider disabled:opacity-50 ${
+                            gemEnabled
+                              ? "border-carmine bg-carmine/10 text-carmine hover:bg-carmine hover:text-card"
+                              : "border-forest bg-forest text-card hover:bg-forest/90"
+                          }`}
+                        >
+                          {settingsBusy === "GEMINI_FALLBACK" ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Power className="h-3 w-3" />
+                          )}
+                          <span>{gemEnabled ? "DÉSACTIVER" : "ACTIVER"}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {(
+                        [
+                          {
+                            id: "FALLBACK_ONLY" as const,
+                            label: "Fallback auto",
+                            sub: "Si Ollama KO ou erreur",
+                          },
+                          {
+                            id: "PARALLEL_BOOST" as const,
+                            label: "Boost parallèle",
+                            sub: "Ollama + Gemini simultanés",
+                          },
+                          {
+                            id: "GEMINI_PRIMARY" as const,
+                            label: "Gemini prioritaire",
+                            sub: "Ollama en secours",
+                          },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={settingsBusy !== null}
+                          onClick={() =>
+                            void handleUpdateGeminiFallback({ mode: opt.id })
+                          }
+                          className={`border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
+                            gemMode === opt.id
+                              ? "border-ink bg-pinned text-ink"
+                              : "border-border bg-paper text-stone hover:border-ink"
+                          }`}
+                        >
+                          <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-ink">
+                            {opt.label}
+                          </p>
+                          <p className="text-[11px] text-stone">{opt.sub}</p>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 font-mono text-[10px] uppercase tracking-wider text-stone">
+                      {gemConfigured && effGemini ? (
+                        <>
+                          <span>
+                            {effGemini.requestsToday} appel(s) ·{" "}
+                            {effGemini.rateLimitHits} 429
+                            {effGemini.perModelRequests &&
+                            Object.keys(effGemini.perModelRequests).length > 0
+                              ? ` · ${Object.entries(effGemini.perModelRequests)
+                                  .map(([m, c]) => `${m}: ${c}`)
+                                  .join(" · ")}`
+                              : effGemini.models.length > 0
+                              ? ` · Chaîne : ${effGemini.models.slice(0, 4).join(" → ")}`
+                              : ""}
+                          </span>
+                          {effGemini.activeCooldowns > 0 && (
+                            <span className="font-bold text-amber">
+                              {effGemini.activeCooldowns} cooldown actif(s)
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span>
+                          Ajoutez <code className="text-ink">GEMINI_API_KEY</code>{" "}
+                          dans <code className="text-ink">.env</code> (plusieurs
+                          clés séparées par des virgules acceptées) puis relancez{" "}
+                          <code className="text-ink">ara</code>.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <AdminNightBatchPanel />
+
               {/* Live Background Queue, Progress & ETA Console */}
               {queue && (
                 <div
@@ -1975,6 +2180,9 @@ export default function AdminPage() {
                           <span className="font-bold text-ink">
                             {health.vps.loadPercent}% ({health.vps.loadAvg1m} /{" "}
                             {health.vps.cores} vCPU)
+                            {health.vps.ollamaConcurrency
+                              ? ` · ${health.vps.ollamaActiveSlots ?? 0}/${health.vps.ollamaConcurrency} slots IA`
+                              : ""}
                           </span>
                         </div>
                         <div className="h-2 w-full bg-paper">

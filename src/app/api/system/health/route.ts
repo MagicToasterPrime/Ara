@@ -11,10 +11,19 @@ import {
   getDocumentStatusMap,
 } from "@/lib/document-status";
 import { isTextExtractableFile } from "@/lib/file-types";
+import { getGeminiFreeStatus } from "@/lib/gemini-free";
 import { checkOcrToolsAvailable } from "@/lib/ocr";
-import { checkOllamaHealth } from "@/lib/ollama";
+import {
+  checkOllamaHealth,
+  getActiveOllamaSlots,
+  getOllamaConcurrency,
+} from "@/lib/ollama";
 import { getStorageStats } from "@/lib/storage";
-import { ensureStudioSchema, isStalePublicArtifact } from "@/lib/studio";
+import {
+  ensureStudioSchema,
+  getStudioArtifactsVersion,
+  isStalePublicArtifact,
+} from "@/lib/studio";
 import { getRecentSystemErrors } from "@/lib/system-logger";
 import { getSystemSettings } from "@/lib/system-settings";
 import {
@@ -75,8 +84,19 @@ async function collectVpsMetrics() {
     dbSizeBytes,
     uptimeSeconds: Math.round(process.uptime()),
     ocr,
+    ollamaConcurrency: getOllamaConcurrency(),
+    ollamaActiveSlots: getActiveOllamaSlots(),
   };
 }
+
+const DOC_QUALITY_CACHE_TTL_MS = 20_000;
+const globalForHealthCache = globalThis as typeof globalThis & {
+  __araDocQualityCache?: {
+    version: number;
+    expiresAt: number;
+    rows: ReturnType<typeof computeDocumentAiQuality>[];
+  };
+};
 
 export async function GET(req: Request) {
   const user = await getCurrentUser();
@@ -92,7 +112,11 @@ export async function GET(req: Request) {
       getSystemSettings(),
     ]);
     const publicSettings = isAdmin ? settings : { ...settings, inviteCode: "" };
-    return NextResponse.json({ ollama, settings: publicSettings });
+    return NextResponse.json({
+      ollama,
+      gemini: getGeminiFreeStatus(),
+      settings: publicSettings,
+    });
   }
 
   await ensureUserAccountSchema();
@@ -159,106 +183,118 @@ export async function GET(req: Request) {
   let adminObservability: Record<string, unknown> = {};
   if (isAdmin) {
     await Promise.all([ensureStudioSchema(), ensureDocumentStatusSchema()]);
-    const [
-      vps,
-      backups,
-      recentErrors,
-      reports,
-      allDocs,
-      publicArtifacts,
-      statusMap,
-    ] = await Promise.all([
+    const currentArtifactsVersion = getStudioArtifactsVersion();
+    const cachedQuality = globalForHealthCache.__araDocQualityCache;
+    const canUseCachedQuality = Boolean(
+      cachedQuality &&
+        cachedQuality.version === currentArtifactsVersion &&
+        Date.now() < cachedQuality.expiresAt
+    );
+
+    const [vps, backups, recentErrors, reports] = await Promise.all([
       collectVpsMetrics(),
       getBackupStatus(),
       getRecentSystemErrors(20),
       listContentReports({ status: "OPEN", limit: 30 }),
-      prisma.document.findMany({
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          title: true,
-          fileName: true,
-          mimeType: true,
-          pageCount: true,
-          isIndexed: true,
-          chapter: {
-            select: {
-              title: true,
-              ue: { select: { id: true, code: true, title: true } },
-            },
-          },
-        },
-      }),
-      prisma.studyArtifact.findMany({
-        where: { isPublic: true, documentId: { not: null } },
-        orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          documentId: true,
-          kind: true,
-          contentJson: true,
-        },
-      }),
-      getDocumentStatusMap(),
     ]);
 
-    const artsByDoc = new Map<
-      string,
-      {
-        summary?: { id: string; contentJson: string; stale: boolean };
-        flashcards?: { id: string; contentJson: string; stale: boolean };
-        quiz?: { id: string; contentJson: string; stale: boolean };
-      }
-    >();
+    let documentQuality = cachedQuality?.rows || [];
+    if (!canUseCachedQuality) {
+      const [allDocs, publicArtifacts, statusMap] = await Promise.all([
+        prisma.document.findMany({
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            title: true,
+            fileName: true,
+            mimeType: true,
+            pageCount: true,
+            isIndexed: true,
+            chapter: {
+              select: {
+                title: true,
+                ue: { select: { id: true, code: true, title: true } },
+              },
+            },
+          },
+        }),
+        prisma.studyArtifact.findMany({
+          where: { isPublic: true, documentId: { not: null } },
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            documentId: true,
+            kind: true,
+            contentJson: true,
+          },
+        }),
+        getDocumentStatusMap(),
+      ]);
 
-    for (const art of publicArtifacts) {
-      if (!art.documentId) continue;
-      const entry = artsByDoc.get(art.documentId) || {};
-      const stale = isStalePublicArtifact(art.kind, art.contentJson);
-      if (art.kind === "SUMMARY") {
-        if (!entry.summary || (entry.summary.stale && !stale)) {
-          entry.summary = { id: art.id, contentJson: art.contentJson, stale };
+      const artsByDoc = new Map<
+        string,
+        {
+          summary?: { id: string; contentJson: string; stale: boolean };
+          flashcards?: { id: string; contentJson: string; stale: boolean };
+          quiz?: { id: string; contentJson: string; stale: boolean };
         }
-      } else if (art.kind === "FLASHCARDS") {
-        if (!entry.flashcards || (entry.flashcards.stale && !stale)) {
-          entry.flashcards = { id: art.id, contentJson: art.contentJson, stale };
-        }
-      } else if (art.kind === "QUIZ") {
-        if (!entry.quiz || (entry.quiz.stale && !stale)) {
-          entry.quiz = { id: art.id, contentJson: art.contentJson, stale };
-        }
-      }
-      artsByDoc.set(art.documentId, entry);
-    }
+      >();
 
-    const documentQuality = allDocs
-      .filter((doc) => {
-        const st = statusMap.get(doc.id);
-        return (
-          st?.processingStatus !== "MEDIA" &&
-          isTextExtractableFile(doc.fileName, doc.mimeType)
-        );
-      })
-      .map((doc) => {
-        const arts = artsByDoc.get(doc.id);
-        const st = statusMap.get(doc.id);
-        return computeDocumentAiQuality({
-          documentId: doc.id,
-          title: doc.title,
-          fileName: doc.fileName,
-          pageCount: doc.pageCount,
-          ueId: doc.chapter.ue.id,
-          ueCode: doc.chapter.ue.code,
-          ueTitle: doc.chapter.ue.title,
-          chapterTitle: doc.chapter.title,
-          isIndexed: doc.isIndexed,
-          processingStatus:
-            st?.processingStatus || (doc.isIndexed ? "READY" : "PENDING"),
-          summaryArtifact: arts?.summary || null,
-          flashcardsArtifact: arts?.flashcards || null,
-          quizArtifact: arts?.quiz || null,
+      for (const art of publicArtifacts) {
+        if (!art.documentId) continue;
+        const entry = artsByDoc.get(art.documentId) || {};
+        const stale = isStalePublicArtifact(art.kind, art.contentJson);
+        if (art.kind === "SUMMARY") {
+          if (!entry.summary || (entry.summary.stale && !stale)) {
+            entry.summary = { id: art.id, contentJson: art.contentJson, stale };
+          }
+        } else if (art.kind === "FLASHCARDS") {
+          if (!entry.flashcards || (entry.flashcards.stale && !stale)) {
+            entry.flashcards = { id: art.id, contentJson: art.contentJson, stale };
+          }
+        } else if (art.kind === "QUIZ") {
+          if (!entry.quiz || (entry.quiz.stale && !stale)) {
+            entry.quiz = { id: art.id, contentJson: art.contentJson, stale };
+          }
+        }
+        artsByDoc.set(art.documentId, entry);
+      }
+
+      documentQuality = allDocs
+        .filter((doc) => {
+          const st = statusMap.get(doc.id);
+          return (
+            st?.processingStatus !== "MEDIA" &&
+            isTextExtractableFile(doc.fileName, doc.mimeType)
+          );
+        })
+        .map((doc) => {
+          const arts = artsByDoc.get(doc.id);
+          const st = statusMap.get(doc.id);
+          return computeDocumentAiQuality({
+            documentId: doc.id,
+            title: doc.title,
+            fileName: doc.fileName,
+            pageCount: doc.pageCount,
+            ueId: doc.chapter.ue.id,
+            ueCode: doc.chapter.ue.code,
+            ueTitle: doc.chapter.ue.title,
+            chapterTitle: doc.chapter.title,
+            isIndexed: doc.isIndexed,
+            processingStatus:
+              st?.processingStatus || (doc.isIndexed ? "READY" : "PENDING"),
+            summaryArtifact: arts?.summary || null,
+            flashcardsArtifact: arts?.flashcards || null,
+            quizArtifact: arts?.quiz || null,
+          });
         });
-      });
+
+      globalForHealthCache.__araDocQualityCache = {
+        version: currentArtifactsVersion,
+        expiresAt: Date.now() + DOC_QUALITY_CACHE_TTL_MS,
+        rows: documentQuality,
+      };
+    }
 
     adminObservability = {
       vps,
@@ -275,6 +311,7 @@ export async function GET(req: Request) {
 
   return NextResponse.json({
     ollama,
+    gemini: getGeminiFreeStatus(),
     storage,
     settings: publicSettings,
     stats: {

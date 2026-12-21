@@ -2,6 +2,13 @@ import { prisma } from "@/lib/prisma";
 
 export type SiteAnnouncementType = "IMPORTANT" | "INFO" | "PREVENTION";
 
+export type NightGenProvider = "LOCAL_OLLAMA" | "AZURE_FOUNDRY";
+export type NightGenAzureMode = "STANDARD" | "BATCH";
+export type GeminiFallbackMode =
+  | "FALLBACK_ONLY"
+  | "PARALLEL_BOOST"
+  | "GEMINI_PRIMARY";
+
 export interface SystemSettings {
   continuousGeneration24h: boolean;
   dailyQuizEnabled: boolean;
@@ -11,6 +18,17 @@ export interface SystemSettings {
   announcementMessage: string;
   inviteCodeEnabled: boolean;
   inviteCode: string;
+  nightGenEnabled: boolean;
+  nightGenProvider: NightGenProvider;
+  nightGenAzureMode: NightGenAzureMode;
+  geminiFallbackEnabled: boolean;
+  geminiFallbackMode: GeminiFallbackMode;
+  azureStandardInputPer1M: number;
+  azureStandardCachedPer1M: number;
+  azureStandardOutputPer1M: number;
+  azureBatchInputPer1M: number;
+  azureBatchCachedPer1M: number;
+  azureBatchOutputPer1M: number;
 }
 
 export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
@@ -22,6 +40,17 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   announcementMessage: "",
   inviteCodeEnabled: false,
   inviteCode: "",
+  nightGenEnabled: false,
+  nightGenProvider: "LOCAL_OLLAMA",
+  nightGenAzureMode: "STANDARD",
+  geminiFallbackEnabled: true,
+  geminiFallbackMode: "FALLBACK_ONLY",
+  azureStandardInputPer1M: 0.1,
+  azureStandardCachedPer1M: 0.01,
+  azureStandardOutputPer1M: 0.5,
+  azureBatchInputPer1M: 0.05,
+  azureBatchCachedPer1M: 0.01,
+  azureBatchOutputPer1M: 0.25,
 };
 
 const SETTING_KEYS = {
@@ -33,6 +62,17 @@ const SETTING_KEYS = {
   announcementMessage: "announcementMessage",
   inviteCodeEnabled: "INVITE_CODE_ENABLED",
   inviteCode: "INVITE_CODE",
+  nightGenEnabled: "NIGHT_GEN_ENABLED",
+  nightGenProvider: "NIGHT_GEN_PROVIDER",
+  nightGenAzureMode: "NIGHT_GEN_AZURE_MODE",
+  geminiFallbackEnabled: "GEMINI_FALLBACK_ENABLED",
+  geminiFallbackMode: "GEMINI_FALLBACK_MODE",
+  azureStandardInputPer1M: "AZURE_STD_IN_1M",
+  azureStandardCachedPer1M: "AZURE_STD_CACHED_1M",
+  azureStandardOutputPer1M: "AZURE_STD_OUT_1M",
+  azureBatchInputPer1M: "AZURE_BATCH_IN_1M",
+  azureBatchCachedPer1M: "AZURE_BATCH_CACHED_1M",
+  azureBatchOutputPer1M: "AZURE_BATCH_OUT_1M",
 } as const;
 
 export function normalizeInviteCode(raw: string | undefined): string {
@@ -96,6 +136,12 @@ export function isContinuous24hModeCached(): boolean {
   return getCachedSystemSettings().continuousGeneration24h;
 }
 
+function parsePositiveFloat(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const n = Number.parseFloat(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
 export async function getSystemSettings(): Promise<SystemSettings> {
   await ensureSystemSettingsSchema();
   try {
@@ -109,13 +155,31 @@ export async function getSystemSettings(): Promise<SystemSettings> {
         ${SETTING_KEYS.announcementType},
         ${SETTING_KEYS.announcementMessage},
         ${SETTING_KEYS.inviteCodeEnabled},
-        ${SETTING_KEYS.inviteCode}
+        ${SETTING_KEYS.inviteCode},
+        ${SETTING_KEYS.nightGenEnabled},
+        ${SETTING_KEYS.nightGenProvider},
+        ${SETTING_KEYS.nightGenAzureMode},
+        ${SETTING_KEYS.geminiFallbackEnabled},
+        ${SETTING_KEYS.geminiFallbackMode},
+        ${SETTING_KEYS.azureStandardInputPer1M},
+        ${SETTING_KEYS.azureStandardCachedPer1M},
+        ${SETTING_KEYS.azureStandardOutputPer1M},
+        ${SETTING_KEYS.azureBatchInputPer1M},
+        ${SETTING_KEYS.azureBatchCachedPer1M},
+        ${SETTING_KEYS.azureBatchOutputPer1M}
       )
     `;
     const map = new Map<string, string>();
     for (const row of rows) {
       map.set(row.key, row.value);
     }
+    const providerRaw = map.get(SETTING_KEYS.nightGenProvider);
+    const azureModeRaw = map.get(SETTING_KEYS.nightGenAzureMode);
+    const geminiModeRaw = map.get(SETTING_KEYS.geminiFallbackMode);
+    const parsedGeminiMode: GeminiFallbackMode =
+      geminiModeRaw === "PARALLEL_BOOST" || geminiModeRaw === "GEMINI_PRIMARY"
+        ? geminiModeRaw
+        : "FALLBACK_ONLY";
     const settings: SystemSettings = {
       continuousGeneration24h: parseBool(
         map.get(SETTING_KEYS.continuousGeneration24h),
@@ -144,6 +208,42 @@ export async function getSystemSettings(): Promise<SystemSettings> {
         DEFAULT_SYSTEM_SETTINGS.inviteCodeEnabled
       ),
       inviteCode: normalizeInviteCode(map.get(SETTING_KEYS.inviteCode)),
+      nightGenEnabled: parseBool(
+        map.get(SETTING_KEYS.nightGenEnabled),
+        DEFAULT_SYSTEM_SETTINGS.nightGenEnabled
+      ),
+      nightGenProvider:
+        providerRaw === "AZURE_FOUNDRY" ? "AZURE_FOUNDRY" : "LOCAL_OLLAMA",
+      nightGenAzureMode: azureModeRaw === "BATCH" ? "BATCH" : "STANDARD",
+      geminiFallbackEnabled: parseBool(
+        map.get(SETTING_KEYS.geminiFallbackEnabled),
+        DEFAULT_SYSTEM_SETTINGS.geminiFallbackEnabled
+      ),
+      geminiFallbackMode: parsedGeminiMode,
+      azureStandardInputPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureStandardInputPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureStandardInputPer1M
+      ),
+      azureStandardCachedPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureStandardCachedPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureStandardCachedPer1M
+      ),
+      azureStandardOutputPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureStandardOutputPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureStandardOutputPer1M
+      ),
+      azureBatchInputPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureBatchInputPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureBatchInputPer1M
+      ),
+      azureBatchCachedPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureBatchCachedPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureBatchCachedPer1M
+      ),
+      azureBatchOutputPer1M: parsePositiveFloat(
+        map.get(SETTING_KEYS.azureBatchOutputPer1M),
+        DEFAULT_SYSTEM_SETTINGS.azureBatchOutputPer1M
+      ),
     };
     globalForSettings.__araSystemSettingsCache = settings;
     return settings;
@@ -204,6 +304,61 @@ export async function updateSystemSettings(
       SETTING_KEYS.inviteCode,
       normalizeInviteCode(patch.inviteCode),
     ]);
+  }
+  if (typeof patch.nightGenEnabled === "boolean") {
+    entries.push([
+      SETTING_KEYS.nightGenEnabled,
+      patch.nightGenEnabled ? "true" : "false",
+    ]);
+  }
+  if (
+    patch.nightGenProvider === "LOCAL_OLLAMA" ||
+    patch.nightGenProvider === "AZURE_FOUNDRY"
+  ) {
+    entries.push([SETTING_KEYS.nightGenProvider, patch.nightGenProvider]);
+  }
+  if (patch.nightGenAzureMode === "STANDARD" || patch.nightGenAzureMode === "BATCH") {
+    entries.push([SETTING_KEYS.nightGenAzureMode, patch.nightGenAzureMode]);
+  }
+  if (typeof patch.geminiFallbackEnabled === "boolean") {
+    entries.push([
+      SETTING_KEYS.geminiFallbackEnabled,
+      patch.geminiFallbackEnabled ? "true" : "false",
+    ]);
+  }
+  if (
+    patch.geminiFallbackMode === "FALLBACK_ONLY" ||
+    patch.geminiFallbackMode === "PARALLEL_BOOST" ||
+    patch.geminiFallbackMode === "GEMINI_PRIMARY"
+  ) {
+    entries.push([SETTING_KEYS.geminiFallbackMode, patch.geminiFallbackMode]);
+  }
+  const rateFields: Array<
+    [
+      keyof Pick<
+        SystemSettings,
+        | "azureStandardInputPer1M"
+        | "azureStandardCachedPer1M"
+        | "azureStandardOutputPer1M"
+        | "azureBatchInputPer1M"
+        | "azureBatchCachedPer1M"
+        | "azureBatchOutputPer1M"
+      >,
+      string
+    ]
+  > = [
+    ["azureStandardInputPer1M", SETTING_KEYS.azureStandardInputPer1M],
+    ["azureStandardCachedPer1M", SETTING_KEYS.azureStandardCachedPer1M],
+    ["azureStandardOutputPer1M", SETTING_KEYS.azureStandardOutputPer1M],
+    ["azureBatchInputPer1M", SETTING_KEYS.azureBatchInputPer1M],
+    ["azureBatchCachedPer1M", SETTING_KEYS.azureBatchCachedPer1M],
+    ["azureBatchOutputPer1M", SETTING_KEYS.azureBatchOutputPer1M],
+  ];
+  for (const [prop, settingKey] of rateFields) {
+    const val = patch[prop];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      entries.push([settingKey, String(val)]);
+    }
   }
 
   for (const [key, value] of entries) {

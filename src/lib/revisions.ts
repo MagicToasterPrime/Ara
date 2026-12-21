@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import {
   checkOllamaHealth,
+  getActiveOllamaSlots,
+  getOllamaConcurrency,
   getOllamaConfig,
   getOllamaInferenceOptions,
   OLLAMA_KEEP_ALIVE,
@@ -11,12 +13,19 @@ import {
   withOllamaLock,
 } from "@/lib/ollama";
 import {
+  callGeminiFreeJson,
+  isGeminiFreeEnabled,
+} from "@/lib/gemini-free";
+import {
   isRevisionQuestionCorrect,
   normalizeTextForMatch,
 } from "@/lib/question-grading";
 import { hasUsableText, normalizePdfExtractedText } from "@/lib/pdf";
 import type { OcclusionMask, SpoilerMaskRect } from "@/lib/quiz-types";
-import { getSystemSettings } from "@/lib/system-settings";
+import {
+  getCachedSystemSettings,
+  getSystemSettings,
+} from "@/lib/system-settings";
 import { getAllUeMetaMap } from "@/lib/ue-meta";
 import { getUserAccountMeta } from "@/lib/user-schema";
 
@@ -57,6 +66,15 @@ export interface RevisionQuestion {
   // QCU / QCM
   options?: string[];
   correctIndices?: number[];
+  optionExplanations?: string[];
+  // Mini-cas clinique progressif
+  clinicalCase?: {
+    caseId: string;
+    stepIndex: number;
+    totalSteps: number;
+    vignette: string;
+    stepTitle: string;
+  };
   // QROC & FILL_BLANK
   sentenceWithBlank?: string;
   correctAnswer?: string;
@@ -1968,27 +1986,47 @@ async function tryOllamaQuizEnrichment(
     return null;
   }
 
-  return withOllamaLock(async () => {
-    const health = await checkOllamaHealth({ useCache: true });
-    if (!health.online) return null;
+  type ParsedEnrichmentPayload = {
+    qcu?: {
+      prompt?: string;
+      options?: string[];
+      correctIndices?: number[];
+      explanation?: string;
+    };
+    qcm?: {
+      prompt?: string;
+      options?: string[];
+      correctIndices?: number[];
+      explanation?: string;
+    };
+    qroc?: {
+      prompt?: string;
+      correctAnswer?: string;
+      acceptedKeywords?: string[];
+      explanation?: string;
+    };
+    flashcard?: {
+      prompt?: string;
+      flashcardBack?: string;
+      explanation?: string;
+    };
+  };
 
-    const { model } = getOllamaConfig();
-
-    const chapterFocus = meta?.chapterTitle
-      ? `CHAPITRE CIBLÉ : « ${meta.chapterTitle} » (${qcuChunk.ueCode}).\n`
+  const chapterFocus = meta?.chapterTitle
+    ? `CHAPITRE CIBLÉ : « ${meta.chapterTitle} » (${qcuChunk.ueCode}).\n`
+    : "";
+  const freshnessBlock = meta?.freshnessSeed
+    ? `CONSIGNE DE FRAÎCHEUR (${meta.freshnessSeed}) : Rédige des questions originales sous un angle nouveau.\n`
+    : "";
+  const avoidBlock =
+    meta?.avoidPrompts && meta.avoidPrompts.length > 0
+      ? `NE RÉPÈTE PAS ces intitulés déjà générés :\n- ${meta.avoidPrompts
+          .slice(-6)
+          .join("\n- ")}\n`
       : "";
-    const freshnessBlock = meta?.freshnessSeed
-      ? `CONSIGNE DE FRAÎCHEUR (${meta.freshnessSeed}) : Rédige des questions originales sous un angle nouveau.\n`
-      : "";
-    const avoidBlock =
-      meta?.avoidPrompts && meta.avoidPrompts.length > 0
-        ? `NE RÉPÈTE PAS ces intitulés déjà générés :\n- ${meta.avoidPrompts
-            .slice(-6)
-            .join("\n- ")}\n`
-        : "";
 
-    // Static system prompt kept identical across all 5 chapter batches for Ollama KV-cache prefix reuse
-    const systemPrompt = `Tu es un enseignant universitaire vétérinaire chargé de créer un QCU, un QCM, une QROC et une flashcard de révision à partir de quatre extraits de cours.
+  // Static system prompt kept identical across all 5 chapter batches for Ollama KV-cache prefix reuse
+  const systemPrompt = `Tu es un enseignant universitaire vétérinaire chargé de créer un QCU, un QCM, une QROC et une flashcard de révision à partir de quatre extraits de cours.
 ${OLLAMA_STRICT_SYSTEM_RULE}
 
 RÈGLES PÉDAGOGIQUES ET JSON STRICTES (4 champs racines : "qcu", "qcm", "qroc", "flashcard") :
@@ -2015,7 +2053,7 @@ RÈGLES PÉDAGOGIQUES ET JSON STRICTES (4 champs racines : "qcu", "qcm", "qroc",
    - "flashcardBack" : réponse verso exacte et concise (1 à 2 phrases) issue de l'extrait 4.
    - "explanation" : repère pédagogique issu de l'extrait 4.`;
 
-    const prompt = `${chapterFocus}${freshnessBlock}${avoidBlock}Produis l'objet JSON ("qcu", "qcm", "qroc", "flashcard") à partir de ces quatre extraits :
+  const prompt = `${chapterFocus}${freshnessBlock}${avoidBlock}Produis l'objet JSON ("qcu", "qcm", "qroc", "flashcard") à partir de ces quatre extraits :
 
 EXTRAIT 1 (pour qcu) [${qcuChunk.ueCode} · ${qcuChunk.chapterTitle}]:
 ${ex1}
@@ -2029,65 +2067,83 @@ ${ex3}
 EXTRAIT 4 (pour flashcard) [${flashcardChunk.ueCode} · ${flashcardChunk.chapterTitle}]:
 ${ex4}`;
 
-    try {
-      const requestBody = {
-        model,
-        system: systemPrompt,
-        prompt,
-        format: REVISION_ENRICHMENT_SCHEMA as unknown,
-        keep_alive: OLLAMA_KEEP_ALIVE,
-        stream: false,
-        options: getOllamaInferenceOptions({
-          num_predict: 1400,
-          repeat_penalty: 1.12,
-        }),
-      };
+  const settings = getCachedSystemSettings();
+  const geminiReady = isGeminiFreeEnabled(settings);
+  const geminiMode = settings.geminiFallbackMode;
 
-      let res = await ollamaPostJson<{ response?: string }>(
-        "/api/generate",
-        requestBody,
-        OLLAMA_TIMEOUT_MS
-      );
+  const tryGemini = () =>
+    callGeminiFreeJson<ParsedEnrichmentPayload>({
+      prompt,
+      system: systemPrompt,
+      maxOutputTokens: 1800,
+      temperature: 0.2,
+      parseFn: (raw) => parseOllamaJsonWithRecovery<ParsedEnrichmentPayload>(raw),
+    });
 
-      // Compatibility fallback if an older Ollama server (< 0.5) rejects JSON Schema objects in `format`
-      if (!res.ok && res.status === 400) {
-        res = await ollamaPostJson<{ response?: string }>(
+  const tryOllama = () =>
+    withOllamaLock(async (): Promise<ParsedEnrichmentPayload | null> => {
+      const health = await checkOllamaHealth({ useCache: true });
+      if (!health.online) return null;
+
+      const { model } = getOllamaConfig();
+
+      try {
+        const requestBody = {
+          model,
+          system: systemPrompt,
+          prompt,
+          format: REVISION_ENRICHMENT_SCHEMA as unknown,
+          keep_alive: OLLAMA_KEEP_ALIVE,
+          stream: false,
+          options: getOllamaInferenceOptions({
+            num_predict: 1400,
+            repeat_penalty: 1.12,
+          }),
+        };
+
+        let res = await ollamaPostJson<{ response?: string }>(
           "/api/generate",
-          { ...requestBody, format: "json" },
+          requestBody,
           OLLAMA_TIMEOUT_MS
         );
+
+        // Compatibility fallback if an older Ollama server (< 0.5) rejects JSON Schema objects in `format`
+        if (!res.ok && res.status === 400) {
+          res = await ollamaPostJson<{ response?: string }>(
+            "/api/generate",
+            { ...requestBody, format: "json" },
+            OLLAMA_TIMEOUT_MS
+          );
+        }
+
+        if (!res.ok || !res.data?.response) return null;
+        return parseOllamaJsonWithRecovery<ParsedEnrichmentPayload>(res.data.response);
+      } catch {
+        return null;
       }
+    });
 
-      if (!res.ok || !res.data?.response) return null;
+  let parsed: ParsedEnrichmentPayload | null = null;
+  if (geminiReady && geminiMode === "GEMINI_PRIMARY") {
+    parsed = (await tryGemini()) ?? (await tryOllama());
+  } else if (geminiReady && geminiMode === "PARALLEL_BOOST") {
+    const health = await checkOllamaHealth({ useCache: true });
+    if (!health.online || getActiveOllamaSlots() >= getOllamaConcurrency()) {
+      parsed = (await tryGemini()) ?? (health.online ? await tryOllama() : null);
+    } else {
+      parsed = (await tryOllama()) ?? (await tryGemini());
+    }
+  } else {
+    parsed = await tryOllama();
+    if (!parsed && geminiReady) {
+      parsed = await tryGemini();
+    }
+  }
 
-      const parsed = parseOllamaJsonWithRecovery<{
-        qcu?: {
-          prompt?: string;
-          options?: string[];
-          correctIndices?: number[];
-          explanation?: string;
-        };
-        qcm?: {
-          prompt?: string;
-          options?: string[];
-          correctIndices?: number[];
-          explanation?: string;
-        };
-        qroc?: {
-          prompt?: string;
-          correctAnswer?: string;
-          acceptedKeywords?: string[];
-          explanation?: string;
-        };
-        flashcard?: {
-          prompt?: string;
-          flashcardBack?: string;
-          explanation?: string;
-        };
-      }>(res.data.response);
+  if (!parsed) return null;
 
-      if (!parsed) return null;
-
+  try {
+    {
       const result: {
         qcu?: Partial<RevisionQuestion>;
         qcm?: Partial<RevisionQuestion>;
@@ -2209,11 +2265,11 @@ ${ex4}`;
       }
 
       return result;
-    } catch (err) {
-      console.warn("[Revisions] Ollama enrichment error:", err);
-      return null;
     }
-  });
+  } catch (err) {
+    console.warn("[Revisions] AI enrichment error:", err);
+    return null;
+  }
 }
 
 export async function generateQuizQuestions(options?: {

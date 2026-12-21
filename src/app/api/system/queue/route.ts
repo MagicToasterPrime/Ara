@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
+import {
+  getGeminiFreeStatus,
+  isGeminiFreeEnabled,
+} from "@/lib/gemini-free";
 import { checkOllamaHealth } from "@/lib/ollama";
 import { prisma } from "@/lib/prisma";
 import {
@@ -9,6 +13,7 @@ import {
 import {
   ensureStudioSchema,
   getBackgroundQueueSnapshot,
+  invalidateStudioArtifactCache,
   requestStopBackgroundQueue,
   requestStopContinuous24hIfOutsideOffPeak,
   runNightlyOffPeakStudyGeneration,
@@ -18,6 +23,7 @@ import {
   getSystemSettings,
   normalizeInviteCode,
   updateSystemSettings,
+  type GeminiFallbackMode,
   type SiteAnnouncementType,
 } from "@/lib/system-settings";
 
@@ -30,6 +36,7 @@ async function buildAdminQueueResponse(notice?: string) {
     queue,
     settings: queue.settings,
     dailyQuiz,
+    gemini: getGeminiFreeStatus(),
     ...(notice ? { notice } : {}),
   };
 }
@@ -74,9 +81,11 @@ export async function POST(req: Request) {
         | "TOGGLE_USER_AI"
         | "UPDATE_ANNOUNCEMENT"
         | "UPDATE_INVITE_CODE"
+        | "UPDATE_GEMINI_FALLBACK"
         | "REGENERATE_DOCUMENT_AI"
         | "CLEAR_ERROR_LOGS";
       enabled?: boolean;
+      mode?: GeminiFallbackMode;
       announcementType?: SiteAnnouncementType;
       announcementMessage?: string;
       inviteCode?: string;
@@ -87,22 +96,49 @@ export async function POST(req: Request) {
     const chapterId = body.chapterId?.trim() || undefined;
     const documentId = body.documentId?.trim() || undefined;
 
+    if (action === "UPDATE_GEMINI_FALLBACK") {
+      const validMode: GeminiFallbackMode | undefined =
+        body.mode === "FALLBACK_ONLY" ||
+        body.mode === "PARALLEL_BOOST" ||
+        body.mode === "GEMINI_PRIMARY"
+          ? body.mode
+          : undefined;
+      const updated = await updateSystemSettings({
+        ...(typeof body.enabled === "boolean"
+          ? { geminiFallbackEnabled: body.enabled }
+          : {}),
+        ...(validMode ? { geminiFallbackMode: validMode } : {}),
+      });
+      const modeLabel =
+        updated.geminiFallbackMode === "GEMINI_PRIMARY"
+          ? "Gemini prioritaire"
+          : updated.geminiFallbackMode === "PARALLEL_BOOST"
+          ? "Boost parallèle (Ollama + Gemini)"
+          : "Fallback auto";
+      const notice = updated.geminiFallbackEnabled
+        ? `Fallback Gemini gratuit activé (${modeLabel}).`
+        : "Fallback Gemini gratuit désactivé.";
+      return NextResponse.json(await buildAdminQueueResponse(notice));
+    }
+
     if (action === "TOGGLE_24H") {
       const enabled = Boolean(body.enabled);
-      await updateSystemSettings({ continuousGeneration24h: enabled });
+      const updated = await updateSystemSettings({ continuousGeneration24h: enabled });
 
       let notice: string | undefined;
       if (enabled) {
         const health = await checkOllamaHealth();
-        if (health.online) {
+        const geminiReady = isGeminiFreeEnabled(updated);
+        if (health.online || geminiReady) {
           void runNightlyOffPeakStudyGeneration({
             mode: "CONTINUOUS_24H",
           });
           await new Promise((resolve) => setTimeout(resolve, 80));
-          notice =
-            "Mode génération continue 24h/24 activé. La file d'indexation et de contenus IA tourne en continu.";
+          notice = health.online
+            ? "Mode génération continue 24h/24 activé. La file d'indexation et de contenus IA tourne en continu."
+            : "Mode 24h/24 activé via fallback Gemini gratuit (Ollama hors-ligne).";
         } else {
-          notice = `Mode 24h/24 enregistré, mais Ollama est hors-ligne (${health.host.replace(/^https?:\/\//, "")}). La génération démarrera dès qu'Ollama sera disponible.`;
+          notice = `Mode 24h/24 enregistré, mais Ollama est hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et Gemini non configuré.`;
         }
       } else {
         requestStopContinuous24hIfOutsideOffPeak();
@@ -236,11 +272,12 @@ export async function POST(req: Request) {
       }
 
       const health = await checkOllamaHealth();
-      if (!health.online) {
+      const geminiReady = isGeminiFreeEnabled(settings);
+      if (!health.online && !geminiReady) {
         return NextResponse.json(
           {
             error: "OLLAMA_OFFLINE",
-            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}).`,
+            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et fallback Gemini non configuré.`,
           },
           { status: 503 }
         );
@@ -252,7 +289,9 @@ export async function POST(req: Request) {
 
       return NextResponse.json(
         await buildAdminQueueResponse(
-          "Génération d'un nouveau quiz journalier lancée en arrière-plan (20 questions · 5 chapitres aléatoires)."
+          health.online
+            ? "Génération d'un nouveau quiz journalier lancée en arrière-plan (20 questions · 5 chapitres aléatoires)."
+            : "Génération du quiz journalier lancée via fallback Gemini gratuit (Ollama hors-ligne)."
         )
       );
     }
@@ -272,12 +311,16 @@ export async function POST(req: Request) {
         );
       }
 
-      const health = await checkOllamaHealth();
-      if (!health.online) {
+      const [health, settings] = await Promise.all([
+        checkOllamaHealth(),
+        getSystemSettings(),
+      ]);
+      const geminiReady = isGeminiFreeEnabled(settings);
+      if (!health.online && !geminiReady) {
         return NextResponse.json(
           {
             error: "OLLAMA_OFFLINE",
-            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}). Démarrez Ollama avant de régénérer.`,
+            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et fallback Gemini non configuré.`,
           },
           { status: 503 }
         );
@@ -291,6 +334,7 @@ export async function POST(req: Request) {
           kind: { in: ["SUMMARY", "FLASHCARDS", "QUIZ"] },
         },
       });
+      invalidateStudioArtifactCache();
 
       void runNightlyOffPeakStudyGeneration({
         force: true,
@@ -302,7 +346,9 @@ export async function POST(req: Request) {
       await new Promise((resolve) => setTimeout(resolve, 60));
       return NextResponse.json(
         await buildAdminQueueResponse(
-          "Régénération ciblée du document lancée en arrière-plan (Fiche, Flashcards, Quiz)."
+          health.online
+            ? "Régénération ciblée du document lancée en arrière-plan (Fiche, Flashcards, Quiz)."
+            : "Régénération ciblée lancée via fallback Gemini gratuit (Ollama hors-ligne)."
         )
       );
     }
@@ -317,12 +363,21 @@ export async function POST(req: Request) {
       action === "START_INDEXING" ||
       action === "START_AI"
     ) {
-      const health = await checkOllamaHealth();
-      if (!health.online) {
+      const [health, settings] = await Promise.all([
+        checkOllamaHealth(),
+        getSystemSettings(),
+      ]);
+      const geminiReady = isGeminiFreeEnabled(settings);
+      const canUseGeminiForAction = action !== "START_INDEXING" && geminiReady;
+      if (!health.online && !canUseGeminiForAction) {
         return NextResponse.json(
           {
             error: "OLLAMA_OFFLINE",
-            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}). Démarrez Ollama avant de lancer la file.`,
+            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}).${
+              action === "START_INDEXING"
+                ? " Ollama est requis pour les embeddings pgvector."
+                : " Configurez GEMINI_API_KEY pour le fallback gratuit."
+            }`,
           },
           { status: 503 }
         );
@@ -345,7 +400,10 @@ export async function POST(req: Request) {
 
       // Short yield so the worker sets isRunning=true before returning the snapshot
       await new Promise((resolve) => setTimeout(resolve, 60));
-      return NextResponse.json(await buildAdminQueueResponse());
+      const notice = !health.online
+        ? "File IA lancée via fallback Gemini gratuit (Ollama hors-ligne)."
+        : undefined;
+      return NextResponse.json(await buildAdminQueueResponse(notice));
     }
 
     return NextResponse.json({ error: "Action inconnue." }, { status: 400 });

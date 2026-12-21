@@ -4,6 +4,12 @@ import https from "node:https";
 import os from "node:os";
 import { prisma } from "@/lib/prisma";
 import { setDocumentProcessingStatus } from "@/lib/document-status";
+import {
+  callGeminiFreeVisionJson,
+  describeImageWithGeminiFree,
+  isGeminiFreeEnabled,
+} from "@/lib/gemini-free";
+import { getCachedSystemSettings } from "@/lib/system-settings";
 import { logSystemError } from "@/lib/system-logger";
 import {
   hasUsableExtractedText,
@@ -49,13 +55,41 @@ export function getOllamaConfig() {
   };
 }
 
+export function getEmbedBatchSize(): number {
+  const cpus = os.cpus()?.length || 0;
+  return cpus >= 6 ? 32 : EMBED_BATCH_SIZE;
+}
+
+export function getOllamaConcurrency(): number {
+  const configured = Number.parseInt(process.env.OLLAMA_CONCURRENCY || "", 10);
+  if (Number.isFinite(configured) && configured >= 1) {
+    return Math.min(4, configured);
+  }
+  const cpus = os.cpus()?.length || 0;
+  const totalRam = os.totalmem() || 0;
+  if (cpus >= 6 && totalRam >= 13 * 1024 * 1024 * 1024) {
+    return 2;
+  }
+  return 1;
+}
+
 export function getOptimalOllamaThreads(): number {
   const configured = Number.parseInt(process.env.OLLAMA_NUM_THREAD || "", 10);
   if (Number.isFinite(configured) && configured >= 1) {
     return configured;
   }
   const detected = os.cpus()?.length || 0;
-  return detected >= 1 ? detected : OLLAMA_DEFAULT_OPTIONS.num_thread;
+  if (detected >= 6) return detected - 1;
+  return detected >= 1 ? Math.max(2, detected) : OLLAMA_DEFAULT_OPTIONS.num_thread;
+}
+
+export function getOptimalOllamaNumBatch(): number {
+  const configured = Number.parseInt(process.env.OLLAMA_NUM_BATCH || "", 10);
+  if (Number.isFinite(configured) && configured >= 128 && configured <= 2048) {
+    return configured;
+  }
+  const detected = os.cpus()?.length || 0;
+  return detected >= 6 ? 1024 : OLLAMA_DEFAULT_OPTIONS.num_batch;
 }
 
 export function getDefaultOllamaNumCtx(): number {
@@ -78,7 +112,7 @@ export function getOllamaInferenceOptions(overrides?: {
     num_thread: overrides?.num_thread ?? getOptimalOllamaThreads(),
     temperature: overrides?.temperature ?? OLLAMA_DEFAULT_OPTIONS.temperature,
     num_ctx: overrides?.num_ctx ?? getDefaultOllamaNumCtx(),
-    num_batch: overrides?.num_batch ?? OLLAMA_DEFAULT_OPTIONS.num_batch,
+    num_batch: overrides?.num_batch ?? getOptimalOllamaNumBatch(),
     ...(overrides?.num_predict !== undefined
       ? { num_predict: overrides.num_predict }
       : {}),
@@ -104,20 +138,44 @@ export function getParisHour(date = new Date()): number {
 
 const globalForOllamaLock = globalThis as typeof globalThis & {
   __araOllamaQueueTail?: Promise<void>;
+  __araOllamaActiveSlots?: number;
+  __araOllamaWaiters?: Array<() => void>;
 };
 
+export function getActiveOllamaSlots(): number {
+  return globalForOllamaLock.__araOllamaActiveSlots ?? 0;
+}
+
 /**
- * Global strict sequential mutex (concurrency = 1) for ALL Ollama API calls.
- * Prevents parallel LLM / embedding / vision invocations on CPU-bound VMs.
+ * Bounded async semaphore for Ollama API calls.
+ * Defaults to concurrency = 2 on >= 6 vCPU / >= 13 GB RAM VMs (configurable via OLLAMA_CONCURRENCY).
  */
+export async function withOllamaSlot<T>(task: () => Promise<T>): Promise<T> {
+  const maxSlots = getOllamaConcurrency();
+  if (!globalForOllamaLock.__araOllamaWaiters) {
+    globalForOllamaLock.__araOllamaWaiters = [];
+  }
+  if ((globalForOllamaLock.__araOllamaActiveSlots ?? 0) >= maxSlots) {
+    await new Promise<void>((resolve) => {
+      globalForOllamaLock.__araOllamaWaiters!.push(resolve);
+    });
+  }
+  globalForOllamaLock.__araOllamaActiveSlots =
+    (globalForOllamaLock.__araOllamaActiveSlots ?? 0) + 1;
+  try {
+    return await task();
+  } finally {
+    globalForOllamaLock.__araOllamaActiveSlots = Math.max(
+      0,
+      (globalForOllamaLock.__araOllamaActiveSlots ?? 1) - 1
+    );
+    const next = globalForOllamaLock.__araOllamaWaiters?.shift();
+    if (next) next();
+  }
+}
+
 export function withOllamaLock<T>(task: () => Promise<T>): Promise<T> {
-  const tail = globalForOllamaLock.__araOllamaQueueTail || Promise.resolve();
-  const run = tail.then(task, task);
-  globalForOllamaLock.__araOllamaQueueTail = run.then(
-    () => undefined,
-    () => undefined
-  );
-  return run;
+  return withOllamaSlot(task);
 }
 
 export interface OllamaJsonResponse<T> {
@@ -225,10 +283,14 @@ export function ollamaPostJson<T>(
     });
 
     req.on("error", (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/(ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT|socket hang up)/i.test(msg)) {
+        markOllamaOffline(msg);
+      }
       void logSystemError({
         source: "OLLAMA",
         message: `Erreur réseau Ollama sur ${endpointPath}`,
-        detail: err instanceof Error ? err.message : String(err),
+        detail: msg,
       });
       finishReject(err);
     });
@@ -408,10 +470,14 @@ export function ollamaPostStream(
 
     req.on("error", (err) => {
       cleanup();
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/(ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT|socket hang up)/i.test(msg)) {
+        markOllamaOffline(msg);
+      }
       void logSystemError({
         source: "OLLAMA",
         message: `Erreur stream Ollama sur ${endpointPath}`,
-        detail: err instanceof Error ? err.message : String(err),
+        detail: msg,
       });
       if (!headerSettled) {
         headerSettled = true;
@@ -439,6 +505,25 @@ const globalForOllamaCache = globalThis as typeof globalThis & {
   __araOllamaHealthCache?: { value: OllamaHealth; expiresAt: number };
   __araOllamaLegacyEmbedOnly?: boolean;
 };
+
+/**
+ * Circuit-breaker helper: immediately marks Ollama offline for `ttlMs` so
+ * subsequent calls fail fast instead of triggering retry/error-log storms.
+ */
+export function markOllamaOffline(reason: string, ttlMs = 10_000): void {
+  const { host, model, embedModel } = getOllamaConfig();
+  globalForOllamaCache.__araOllamaHealthCache = {
+    value: {
+      online: false,
+      host,
+      models: [],
+      configuredModel: model,
+      embedModel,
+      error: reason,
+    },
+    expiresAt: Date.now() + ttlMs,
+  };
+}
 
 export async function checkOllamaHealth(options?: {
   useCache?: boolean;
@@ -570,6 +655,11 @@ export async function generateEmbeddingsBatch(
   }
 
   return withOllamaLock(async () => {
+    const health = await checkOllamaHealth({ useCache: true });
+    if (!health.online) {
+      return results;
+    }
+
     const { embedModel } = getOllamaConfig();
 
     if (!globalForOllamaCache.__araOllamaLegacyEmbedOnly) {
@@ -606,16 +696,31 @@ export async function generateEmbeddingsBatch(
           globalForOllamaCache.__araOllamaLegacyEmbedOnly = true;
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/(ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ETIMEDOUT|socket hang up)/i.test(msg)) {
+          markOllamaOffline(msg);
+          return results;
+        }
         console.warn("[Ollama] Batch /api/embed warning, falling back:", err);
       }
     }
 
+    const recheck = await checkOllamaHealth({ useCache: true });
+    if (!recheck.online) {
+      return results;
+    }
+
     // Fallback: sequential legacy /api/embeddings inside the same lock
     for (let j = 0; j < validInputs.length; j += 1) {
-      results[validIndexes[j]] = await generateLegacySingleEmbeddingUnlocked(
+      const vec = await generateLegacySingleEmbeddingUnlocked(
         validInputs[j],
         embedModel
       );
+      results[validIndexes[j]] = vec;
+      if (!vec) {
+        const h = await checkOllamaHealth({ useCache: true });
+        if (!h.online) break;
+      }
     }
     return results;
   });
@@ -806,14 +911,15 @@ export async function embedExistingDocumentChunks(
   let embeddedCount = rows.filter((r) => Boolean(r.hasEmbedding)).length;
   let stopped = false;
 
+  const embedBatchSize = getEmbedBatchSize();
   const pendingRows = rows.filter((r) => !r.hasEmbedding);
-  for (let i = 0; i < pendingRows.length; i += EMBED_BATCH_SIZE) {
+  for (let i = 0; i < pendingRows.length; i += embedBatchSize) {
     if (options?.shouldStop?.()) {
       stopped = true;
       break;
     }
 
-    const batch = pendingRows.slice(i, i + EMBED_BATCH_SIZE);
+    const batch = pendingRows.slice(i, i + embedBatchSize);
     const t0 = Date.now();
     const embeddings = await generateEmbeddingsBatch(
       batch.map((r) => r.content)
@@ -837,6 +943,12 @@ export async function embedExistingDocumentChunks(
     if (updates.length > 0) {
       await prisma.$transaction(updates);
       embeddedCount += updates.length;
+    } else {
+      const h = await checkOllamaHealth({ useCache: true });
+      if (!h.online) {
+        stopped = true;
+        break;
+      }
     }
 
     const avgChunkMs = Math.max(
@@ -933,9 +1045,10 @@ export async function indexDocumentPages(
   }
 
   let embeddedCount = 0;
+  const embedBatchSize = getEmbedBatchSize();
 
-  for (let i = 0; i < rawChunks.length; i += EMBED_BATCH_SIZE) {
-    const batch = rawChunks.slice(i, i + EMBED_BATCH_SIZE);
+  for (let i = 0; i < rawChunks.length; i += embedBatchSize) {
+    const batch = rawChunks.slice(i, i + embedBatchSize);
     const embeddings = await generateEmbeddingsBatch(
       batch.map((c) => c.content)
     );
@@ -1019,42 +1132,59 @@ export async function describeImageWithOllama(
   imageBase64: string,
   promptContext?: string
 ): Promise<string | null> {
-  return withOllamaLock(async () => {
-    const health = await checkOllamaHealth({ useCache: true });
-    const visionModel = resolveOllamaVisionModel(health);
-    if (!visionModel) {
-      return null;
-    }
+  const settings = getCachedSystemSettings();
+  const geminiReady = isGeminiFreeEnabled(settings);
 
-    const cleanBase64 = imageBase64.replace(
-      /^data:image\/[^;]+;base64,/,
-      ""
-    );
+  const tryOllama = () =>
+    withOllamaLock(async () => {
+      const health = await checkOllamaHealth({ useCache: true });
+      const visionModel = resolveOllamaVisionModel(health);
+      if (!visionModel) {
+        return null;
+      }
 
-    try {
-      const res = await ollamaPostJson<{ response?: string }>(
-        "/api/generate",
-        {
-          model: visionModel,
-          system: `Tu es un enseignant universitaire vétérinaire qui analyse des figures et schémas de cours. ${OLLAMA_STRICT_SYSTEM_RULE}`,
-          prompt: `Analyse cette page/figure de cours universitaire en français. Décris les schémas, organes, espèces/races, courbes, relations fléchées et légendes visibles.${
-            promptContext ? ` Contexte demandé : ${promptContext}` : ""
-          }`,
-          images: [cleanBase64],
-          keep_alive: OLLAMA_KEEP_ALIVE,
-          stream: false,
-          options: getOllamaInferenceOptions({ num_predict: 800 }),
-        },
-        OLLAMA_TIMEOUT_MS
+      const cleanBase64 = imageBase64.replace(
+        /^data:image\/[^;]+;base64,/,
+        ""
       );
 
-      if (!res.ok || !res.data) return null;
-      return res.data.response?.trim() || null;
-    } catch (err) {
-      console.warn("[Ollama] Vision analysis error:", err);
-      return null;
-    }
-  });
+      try {
+        const res = await ollamaPostJson<{ response?: string }>(
+          "/api/generate",
+          {
+            model: visionModel,
+            system: `Tu es un enseignant universitaire vétérinaire qui analyse des figures et schémas de cours. ${OLLAMA_STRICT_SYSTEM_RULE}`,
+            prompt: `Analyse cette page/figure de cours universitaire en français. Décris les schémas, organes, espèces/races, courbes, relations fléchées et légendes visibles.${
+              promptContext ? ` Contexte demandé : ${promptContext}` : ""
+            }`,
+            images: [cleanBase64],
+            keep_alive: OLLAMA_KEEP_ALIVE,
+            stream: false,
+            options: getOllamaInferenceOptions({ num_predict: 800 }),
+          },
+          OLLAMA_TIMEOUT_MS
+        );
+
+        if (!res.ok || !res.data) return null;
+        return res.data.response?.trim() || null;
+      } catch (err) {
+        console.warn("[Ollama] Vision analysis error:", err);
+        return null;
+      }
+    });
+
+  if (geminiReady && settings.geminiFallbackMode === "GEMINI_PRIMARY") {
+    const geminiDesc = await describeImageWithGeminiFree(imageBase64, promptContext);
+    if (geminiDesc) return geminiDesc;
+    return tryOllama();
+  }
+
+  const localDesc = await tryOllama();
+  if (localDesc) return localDesc;
+  if (geminiReady) {
+    return describeImageWithGeminiFree(imageBase64, promptContext);
+  }
+  return null;
 }
 
 export async function callOllamaVisionJson<T>(params: {
@@ -1081,46 +1211,73 @@ export async function callOllamaVisionJson<T>(params: {
   );
   if (!cleanBase64) return null;
 
-  return withOllamaLock(async () => {
-    if (params.shouldStop?.()) return null;
-    const health = await checkOllamaHealth({ useCache: true });
-    const visionModel = resolveOllamaVisionModel(health);
-    if (!visionModel) return null;
+  const settings = getCachedSystemSettings();
+  const geminiReady = isGeminiFreeEnabled(settings);
 
-    try {
-      const requestBody = {
-        model: visionModel,
-        system: systemPrompt,
-        prompt: params.prompt,
-        images: [cleanBase64],
-        format: schemaOrJson,
-        keep_alive: OLLAMA_KEEP_ALIVE,
-        stream: false,
-        options: getOllamaInferenceOptions({
-          num_predict: params.numPredict ?? 1600,
-          repeat_penalty: 1.1,
-        }),
-      };
+  const tryGeminiVision = () =>
+    callGeminiFreeVisionJson<T>({
+      imageBase64: params.imageBase64,
+      prompt: params.prompt,
+      system: systemPrompt,
+      maxOutputTokens: params.numPredict ?? 1800,
+      shouldStop: params.shouldStop,
+      parseFn: params.parseFn,
+    });
 
-      let res = await ollamaPostJson<{ response?: string }>(
-        "/api/generate",
-        requestBody,
-        timeoutMs
-      );
+  const tryOllamaVision = () =>
+    withOllamaLock(async () => {
+      if (params.shouldStop?.()) return null;
+      const health = await checkOllamaHealth({ useCache: true });
+      const visionModel = resolveOllamaVisionModel(health);
+      if (!visionModel) return null;
 
-      if (!res.ok && res.status === 400 && typeof schemaOrJson === "object") {
-        res = await ollamaPostJson<{ response?: string }>(
+      try {
+        const requestBody = {
+          model: visionModel,
+          system: systemPrompt,
+          prompt: params.prompt,
+          images: [cleanBase64],
+          format: schemaOrJson,
+          keep_alive: OLLAMA_KEEP_ALIVE,
+          stream: false,
+          options: getOllamaInferenceOptions({
+            num_predict: params.numPredict ?? 1600,
+            repeat_penalty: 1.1,
+          }),
+        };
+
+        let res = await ollamaPostJson<{ response?: string }>(
           "/api/generate",
-          { ...requestBody, format: "json" },
+          requestBody,
           timeoutMs
         );
-      }
 
-      if (!res.ok || !res.data?.response) return null;
-      return params.parseFn(res.data.response);
-    } catch (err) {
-      console.warn("[Ollama] Vision JSON error:", err);
-      return null;
-    }
-  });
+        if (!res.ok && res.status === 400 && typeof schemaOrJson === "object") {
+          res = await ollamaPostJson<{ response?: string }>(
+            "/api/generate",
+            { ...requestBody, format: "json" },
+            timeoutMs
+          );
+        }
+
+        if (!res.ok || !res.data?.response) return null;
+        return params.parseFn(res.data.response);
+      } catch (err) {
+        console.warn("[Ollama] Vision JSON error:", err);
+        return null;
+      }
+    });
+
+  if (geminiReady && settings.geminiFallbackMode === "GEMINI_PRIMARY") {
+    const gemRes = await tryGeminiVision();
+    if (gemRes !== null) return gemRes;
+    return tryOllamaVision();
+  }
+
+  const localRes = await tryOllamaVision();
+  if (localRes !== null) return localRes;
+  if (geminiReady && !params.shouldStop?.()) {
+    return tryGeminiVision();
+  }
+  return null;
 }

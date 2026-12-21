@@ -6,6 +6,10 @@ import {
   readExtractedImageBuffer,
 } from "@/lib/course-images";
 import {
+  isGeminiFreeEnabled,
+  streamGeminiFreeChat,
+} from "@/lib/gemini-free";
+import {
   checkOllamaHealth,
   describeImageWithOllama,
   formatVectorLiteral,
@@ -67,11 +71,12 @@ export async function POST(req: Request) {
   }
 
   const health = await checkOllamaHealth();
-  if (!health.online) {
+  const geminiReady = isGeminiFreeEnabled(settings);
+  if (!health.online && !geminiReady) {
     return NextResponse.json(
       {
         error: "OLLAMA_OFFLINE",
-        message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")})`,
+        message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et fallback Gemini non configuré.`,
       },
       { status: 503 }
     );
@@ -171,8 +176,8 @@ export async function POST(req: Request) {
       );
     }
 
-    // 2. Vector similarity search via pgvector scoped appropriately
-    const embedding = await generateEmbedding(question);
+    // 2. Vector similarity search via pgvector scoped appropriately (only when Ollama is online)
+    const embedding = health.online ? await generateEmbedding(question) : null;
 
     if (embedding) {
       const vectorLiteral = formatVectorLiteral(embedding);
@@ -406,12 +411,16 @@ export async function POST(req: Request) {
       }
     }
 
+    const preferGemini =
+      geminiReady &&
+      (!health.online || settings.geminiFallbackMode === "GEMINI_PRIMARY");
+
     const useNativeMultimodal = Boolean(
-      attachedImageBase64 && visionModel && visionModel === model
+      attachedImageBase64 && visionModel && visionModel === model && health.online
     );
 
     let visualNote = "";
-    if (attachedImageBase64 && !useNativeMultimodal) {
+    if (attachedImageBase64 && !useNativeMultimodal && !preferGemini) {
       const desc = await describeImageWithOllama(attachedImageBase64, question);
       if (desc) {
         visualNote = `ANALYSE VISUELLE (${attachedImageLabel || "FIGURE"}) :\n${desc}\n\n---\n\n`;
@@ -449,7 +458,89 @@ CONSIGNES :
 EXTRAITS DOCUMENTAIRES :
 ${contextBlock}`;
 
-    // Acquire global sequential Ollama lock (concurrency = 1) for the lifetime of this stream
+    const buildGeminiNdjsonResponse = async (): Promise<Response | null> => {
+      if (!geminiReady) return null;
+      const gemStream = await streamGeminiFreeChat({
+        systemPrompt,
+        messages: [
+          ...history.map((m) => ({
+            role: (m.role === "assistant" ? "assistant" : "user") as
+              | "user"
+              | "assistant",
+            content: m.content,
+          })),
+          { role: "user", content: question },
+        ],
+        imageBase64: attachedImageBase64 || undefined,
+        signal: req.signal,
+      });
+      if (!gemStream) return null;
+
+      const encoder = new TextEncoder();
+      const reader = gemStream.stream.getReader();
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(
+            encoder.encode(`${JSON.stringify({ type: "sources", sources })}\n`)
+          );
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) {
+                controller.enqueue(
+                  encoder.encode(
+                    `${JSON.stringify({ type: "token", content: value })}\n`
+                  )
+                );
+              }
+            }
+            controller.enqueue(
+              encoder.encode(`${JSON.stringify({ type: "done" })}\n`)
+            );
+          } catch (err) {
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({
+                  type: "error",
+                  message:
+                    err instanceof Error ? err.message : "Erreur stream Gemini",
+                })}\n`
+              )
+            );
+          } finally {
+            controller.close();
+          }
+        },
+        cancel() {
+          void reader.cancel().catch(() => null);
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "application/x-ndjson; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "X-Ara-Provider": `gemini-free:${gemStream.model}`,
+        },
+      });
+    };
+
+    if (preferGemini) {
+      const gemResp = await buildGeminiNdjsonResponse();
+      if (gemResp) return gemResp;
+      if (!health.online) {
+        return NextResponse.json(
+          {
+            error: "AI_UNAVAILABLE",
+            message:
+              "Ollama est hors-ligne et le fallback Gemini est temporairement indisponible (quota ou erreur réseau).",
+          },
+          { status: 503 }
+        );
+      }
+    }
+
+    // Acquire global bounded Ollama slot for the lifetime of this stream
     let releaseLock: () => void = () => {};
     let lockReleased = false;
     const safeReleaseLock = () => {
@@ -498,11 +589,15 @@ ${contextBlock}`;
       );
     } catch (streamInitErr) {
       safeReleaseLock();
+      const gemResp = await buildGeminiNdjsonResponse();
+      if (gemResp) return gemResp;
       throw streamInitErr;
     }
 
     if (!ollamaRes.ok || !ollamaRes.stream) {
       safeReleaseLock();
+      const gemResp = await buildGeminiNdjsonResponse();
+      if (gemResp) return gemResp;
       return NextResponse.json(
         {
           error: "OLLAMA_ERROR",

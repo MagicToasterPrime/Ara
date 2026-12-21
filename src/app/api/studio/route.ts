@@ -14,6 +14,7 @@ import {
   generateStudioArtifact,
   hasExistingPublicArtifact,
   hasUsableChunksText,
+  invalidateStudioArtifactCache,
   isStalePublicArtifact,
   type PageImageInput,
   type StudioArtifactKind,
@@ -410,6 +411,7 @@ async function executeStudioGeneration(params: {
         },
       });
 
+  invalidateStudioArtifactCache(artifact.id);
   return {
     ok: true,
     status: existingToReplace ? 200 : 201,

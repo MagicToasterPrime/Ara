@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 
 export type SystemErrorSource =
   | "OLLAMA"
+  | "GEMINI"
   | "PDF_OCR"
   | "STUDIO"
   | "BACKUP"
@@ -17,8 +18,13 @@ export interface SystemErrorLogEntry {
   createdAt: string;
 }
 
+const LOG_DEDUP_WINDOW_MS = 30_000;
+const PRUNE_EVERY_N_INSERTS = 25;
+
 const globalForLogs = globalThis as typeof globalThis & {
   __araSystemLogSchemaEnsured?: boolean;
+  __araSystemLogThrottleMap?: Map<string, number>;
+  __araSystemLogInsertCount?: number;
 };
 
 export async function ensureSystemLogSchema(): Promise<void> {
@@ -52,9 +58,26 @@ export async function logSystemError(params: {
   documentId?: string;
 }): Promise<void> {
   try {
+    const message = params.message.trim().slice(0, 500) || "Erreur système";
+    const throttleKey = `${params.source}:${message}`;
+    if (!globalForLogs.__araSystemLogThrottleMap) {
+      globalForLogs.__araSystemLogThrottleMap = new Map();
+    }
+    const throttleMap = globalForLogs.__araSystemLogThrottleMap;
+    const now = Date.now();
+    const lastLoggedAt = throttleMap.get(throttleKey) ?? 0;
+    if (now - lastLoggedAt < LOG_DEDUP_WINDOW_MS) {
+      return;
+    }
+    throttleMap.set(throttleKey, now);
+    if (throttleMap.size > 200) {
+      throttleMap.forEach((ts, k) => {
+        if (now - ts >= LOG_DEDUP_WINDOW_MS) throttleMap.delete(k);
+      });
+    }
+
     await ensureSystemLogSchema();
     const id = `errlog-${crypto.randomUUID().slice(0, 12)}`;
-    const message = params.message.trim().slice(0, 500) || "Erreur système";
     const detail = params.detail ? params.detail.trim().slice(0, 1500) : null;
     const documentId = params.documentId?.trim() || null;
 
@@ -63,13 +86,17 @@ export async function logSystemError(params: {
       VALUES (${id}, ${params.source}, ${message}, ${detail}, ${documentId}, NOW())
     `;
 
-    // Keep at most the latest 150 entries
-    await prisma.$executeRawUnsafe(`
-      DELETE FROM "SystemErrorLog"
-      WHERE "id" NOT IN (
-        SELECT "id" FROM "SystemErrorLog" ORDER BY "createdAt" DESC LIMIT 150
-      );
-    `);
+    // Prune at most once every 25 inserts to avoid DB churn during outage spikes
+    const count = (globalForLogs.__araSystemLogInsertCount ?? 0) + 1;
+    globalForLogs.__araSystemLogInsertCount = count;
+    if (count % PRUNE_EVERY_N_INSERTS === 0) {
+      await prisma.$executeRawUnsafe(`
+        DELETE FROM "SystemErrorLog"
+        WHERE "id" NOT IN (
+          SELECT "id" FROM "SystemErrorLog" ORDER BY "createdAt" DESC LIMIT 150
+        );
+      `);
+    }
   } catch (err) {
     console.warn("[SystemLogger] Insert warning:", err);
   }
