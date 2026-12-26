@@ -1,6 +1,12 @@
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { prisma } from "@/lib/prisma";
+import {
+  checkRateLimit,
+  getClientIp,
+  isValidEmail,
+  timingSafeEqualStrings,
+} from "@/lib/security";
 import { getSystemSettings, normalizeInviteCode } from "@/lib/system-settings";
 import {
   ensureUserAccountSchema,
@@ -32,6 +38,14 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const rl = checkRateLimit(`register:${getClientIp(req)}`, 10, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Trop de tentatives. Réessayez dans quelques minutes." },
+      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+    );
+  }
+
   try {
     await ensureUserAccountSchema();
 
@@ -48,7 +62,7 @@ export async function POST(req: Request) {
     const password = body.password || "";
     const providedInviteCode = normalizeInviteCode(body.inviteCode);
 
-    if (!name || !email || password.length < 6) {
+    if (!name || name.length > 100 || !isValidEmail(email) || password.length < 6 || password.length > 200) {
       return NextResponse.json(
         {
           error:
@@ -77,7 +91,7 @@ export async function POST(req: Request) {
       if (
         !settings.inviteCodeEnabled ||
         !expectedCode ||
-        providedInviteCode !== expectedCode
+        !timingSafeEqualStrings(providedInviteCode, expectedCode)
       ) {
         return NextResponse.json(
           {

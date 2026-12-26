@@ -8,6 +8,7 @@ import {
   callGeminiFreeVisionJson,
   describeImageWithGeminiFree,
   isGeminiFreeEnabled,
+  isGeminiOnlyMode,
 } from "@/lib/gemini-free";
 import { getCachedSystemSettings } from "@/lib/system-settings";
 import { logSystemError } from "@/lib/system-logger";
@@ -1173,6 +1174,12 @@ export async function describeImageWithOllama(
       }
     });
 
+  if (isGeminiOnlyMode(settings)) {
+    return geminiReady
+      ? describeImageWithGeminiFree(imageBase64, promptContext)
+      : null;
+  }
+
   if (geminiReady && settings.geminiFallbackMode === "GEMINI_PRIMARY") {
     const geminiDesc = await describeImageWithGeminiFree(imageBase64, promptContext);
     if (geminiDesc) return geminiDesc;
@@ -1267,6 +1274,10 @@ export async function callOllamaVisionJson<T>(params: {
         return null;
       }
     });
+
+  if (isGeminiOnlyMode(settings)) {
+    return geminiReady ? tryGeminiVision() : null;
+  }
 
   if (geminiReady && settings.geminiFallbackMode === "GEMINI_PRIMARY") {
     const gemRes = await tryGeminiVision();

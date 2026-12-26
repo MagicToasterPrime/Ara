@@ -8,6 +8,7 @@ import {
   FileCode2,
   FileText,
   Image as ImageIcon,
+  KeyRound,
   Layers,
   ListChecks,
   Loader2,
@@ -18,6 +19,11 @@ import {
 } from "lucide-react";
 import { useSpix } from "@/components/SpixContext";
 import { StudioArtifactViewer } from "@/components/StudioArtifactViewer";
+import {
+  BYOK_EVENT_NAME,
+  getByokHeaders,
+  getStoredUserGeminiKey,
+} from "@/lib/byok-client";
 import { getFileKind } from "@/lib/file-types";
 import {
   extractIllustratedPdfPagesForAi,
@@ -74,6 +80,10 @@ export function SpixWidget() {
   const [messages, setMessages] = useState<ChatTurn[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [ollamaOnline, setOllamaOnline] = useState<boolean | null>(null);
+  const [geminiReady, setGeminiReady] = useState(false);
+  const [geminiOnlyMode, setGeminiOnlyMode] = useState(false);
+  const [byokModeEnabled, setByokModeEnabled] = useState(false);
+  const [byokConfigured, setByokConfigured] = useState(false);
   const [ollamaHost, setOllamaHost] = useState("127.0.0.1:11434");
   const [ollamaModel, setOllamaModel] = useState("gemma3:12b");
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -83,6 +93,15 @@ export function SpixWidget() {
   useEffect(() => {
     setScopeOverride("AUTO");
   }, [pageContext.mode, pageContext.ueId, pageContext.documentId]);
+
+  useEffect(() => {
+    const syncByok = () => {
+      setByokConfigured(Boolean(getStoredUserGeminiKey()));
+    };
+    syncByok();
+    window.addEventListener(BYOK_EVENT_NAME, syncByok);
+    return () => window.removeEventListener(BYOK_EVENT_NAME, syncByok);
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -97,14 +116,43 @@ export function SpixWidget() {
             host: string;
             configuredModel: string;
           };
+          gemini?: {
+            configured?: boolean;
+            envEnabled?: boolean;
+          };
           settings?: {
             userAiAndSpixEnabled?: boolean;
+            geminiFallbackEnabled?: boolean;
+            geminiFallbackMode?: string;
+            geminiByokEnabled?: boolean;
           };
         };
         if (active && data.ollama) {
           setOllamaOnline(data.ollama.online);
           setOllamaHost(data.ollama.host.replace(/^https?:\/\//, ""));
           setOllamaModel(data.ollama.configuredModel);
+        }
+        if (active) {
+          const isByokEnabled = Boolean(data.settings?.geminiByokEnabled);
+          const userHasByok = Boolean(
+            isByokEnabled && getStoredUserGeminiKey()
+          );
+          setByokModeEnabled(isByokEnabled);
+          setByokConfigured(userHasByok);
+          setGeminiOnlyMode(
+            Boolean(
+              data.settings?.geminiFallbackEnabled !== false &&
+                data.settings?.geminiFallbackMode === "GEMINI_ONLY"
+            )
+          );
+          setGeminiReady(
+            userHasByok ||
+              Boolean(
+                data.gemini?.configured &&
+                  data.gemini?.envEnabled !== false &&
+                  data.settings?.geminiFallbackEnabled !== false
+              )
+          );
         }
         if (
           active &&
@@ -447,7 +495,10 @@ export function SpixWidget() {
 
       const res = await fetch("/api/spix/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...getByokHeaders(),
+        },
         body: JSON.stringify({
           question: trimmed,
           scope: scopeOverride,
@@ -574,15 +625,23 @@ export function SpixWidget() {
               </span>
               <span
                 className={`border px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider ${
-                  ollamaOnline === true
+                  (geminiOnlyMode ? geminiReady : ollamaOnline === true || geminiReady)
                     ? "border-forest bg-forest/20 text-card"
-                    : ollamaOnline === false
+                    : ollamaOnline === false || geminiOnlyMode
                     ? "border-carmine bg-carmine/20 text-card"
                     : "border-card/30 text-card/80"
                 }`}
               >
-                {ollamaOnline === true
+                {byokConfigured
+                  ? "BYOK"
+                  : geminiOnlyMode && geminiReady
+                  ? "GEMINI ONLY"
+                  : geminiOnlyMode && !geminiReady
+                  ? "CLÉ REQUISE"
+                  : ollamaOnline === true
                   ? ollamaModel
+                  : geminiReady
+                  ? "GEMINI FREE"
                   : ollamaOnline === false
                   ? "HORS-LIGNE"
                   : "..."}
@@ -693,8 +752,52 @@ export function SpixWidget() {
             </div>
           )}
 
-          {/* Offline Banner */}
-          {userAiAndSpixEnabled && ollamaOnline === false && (
+          {/* Offline / Fallback / Gemini Only Banner */}
+          {userAiAndSpixEnabled && geminiOnlyMode && !geminiReady && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-paper px-4 py-2 text-xs text-ink">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber" />
+                <span className="font-mono text-[10px] uppercase tracking-wider">
+                  Mode Gemini Only actif — configurez une clé API (Admin ou BYOK)
+                </span>
+              </div>
+              {byokModeEnabled && !byokConfigured && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.dispatchEvent(new CustomEvent("ara-open-byok-modal"))
+                  }
+                  className="inline-flex items-center gap-1 border border-[#3D6B99] bg-card px-2 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[#3D6B99] hover:bg-[#3D6B99] hover:text-card"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  <span>Configurer ma clé Gemini (tuto)</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {userAiAndSpixEnabled &&
+            byokModeEnabled &&
+            !byokConfigured &&
+            !(geminiOnlyMode && !geminiReady) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#3D6B99]/30 bg-[#3D6B99]/10 px-4 py-1.5 text-xs text-ink">
+                <span className="font-mono text-[9px] uppercase tracking-wider text-[#3D6B99]">
+                  BYOK disponible — clé gratuite perso
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.dispatchEvent(new CustomEvent("ara-open-byok-modal"))
+                  }
+                  className="inline-flex items-center gap-1 border border-[#3D6B99] bg-card px-2 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-[#3D6B99] hover:bg-[#3D6B99] hover:text-card"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  <span>Configurer ma clé Gemini (tuto)</span>
+                </button>
+              </div>
+            )}
+
+          {userAiAndSpixEnabled && !geminiOnlyMode && ollamaOnline === false && !geminiReady && (
             <div className="flex items-center gap-2 border-b border-border bg-paper px-4 py-2 text-xs text-ink">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber" />
               <span className="font-mono text-[10px] uppercase tracking-wider">
@@ -703,7 +806,18 @@ export function SpixWidget() {
             </div>
           )}
 
-          {errorBanner && ollamaOnline !== false && (
+          {userAiAndSpixEnabled && !geminiOnlyMode && ollamaOnline === false && geminiReady && (
+            <div className="flex items-center gap-2 border-b border-border bg-paper px-4 py-2 text-xs text-ink">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-forest" />
+              <span className="font-mono text-[10px] uppercase tracking-wider text-forest">
+                {byokConfigured
+                  ? "Votre clé Gemini BYOK est active"
+                  : "Relais Gemini gratuit actif (Ollama hors-ligne)"}
+              </span>
+            </div>
+          )}
+
+          {errorBanner && (geminiOnlyMode ? geminiReady : ollamaOnline !== false || geminiReady) && (
             <div className="border-b border-carmine/30 bg-carmine/10 px-4 py-2 font-mono text-[10px] text-carmine">
               {errorBanner}
             </div>

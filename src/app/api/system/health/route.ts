@@ -25,7 +25,10 @@ import {
   isStalePublicArtifact,
 } from "@/lib/studio";
 import { getRecentSystemErrors } from "@/lib/system-logger";
-import { getSystemSettings } from "@/lib/system-settings";
+import {
+  getSystemSettings,
+  hydrateAdminGeminiKeys,
+} from "@/lib/system-settings";
 import {
   ensureUserAccountSchema,
   getAllUsersAccountMeta,
@@ -107,6 +110,7 @@ export async function GET(req: Request) {
   const isAdmin = user.globalRole === "YEAR_ADMIN";
   const url = new URL(req.url);
   if (url.searchParams.get("lite") === "1") {
+    await hydrateAdminGeminiKeys();
     const [ollama, settings] = await Promise.all([
       checkOllamaHealth({ useCache: true }),
       getSystemSettings(),
@@ -119,7 +123,7 @@ export async function GET(req: Request) {
     });
   }
 
-  await ensureUserAccountSchema();
+  await Promise.all([ensureUserAccountSchema(), hydrateAdminGeminiKeys()]);
 
   const [ollama, storage, settings, counts, metaMap] = await Promise.all([
     checkOllamaHealth({ useCache: true }),

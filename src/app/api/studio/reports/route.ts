@@ -59,7 +59,7 @@ export async function POST(req: Request) {
       description?: string;
     };
 
-    const description = body.description?.trim() || "";
+    const description = (body.description?.trim() || "").slice(0, 2000);
     if (description.length < 4) {
       return NextResponse.json(
         { error: "Veuillez décrire l'erreur relevée (4 caractères min.)." },
@@ -86,7 +86,7 @@ export async function POST(req: Request) {
       documentId: body.documentId,
       artifactId: body.artifactId,
       targetKind: body.targetKind || "SUMMARY",
-      itemLabel: body.itemLabel || "Contenu IA",
+      itemLabel: (body.itemLabel || "Contenu IA").slice(0, 200),
       description,
     });
 

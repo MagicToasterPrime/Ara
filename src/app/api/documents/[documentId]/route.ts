@@ -116,7 +116,7 @@ export async function PATCH(
       where: { id: doc.id },
       data: {
         ...(body.isPinned !== undefined ? { isPinned: Boolean(body.isPinned) } : {}),
-        ...(body.title?.trim() ? { title: body.title.trim() } : {}),
+        ...(body.title?.trim() ? { title: body.title.trim().slice(0, 200) } : {}),
       },
     });
 

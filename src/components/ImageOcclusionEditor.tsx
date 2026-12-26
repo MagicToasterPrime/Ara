@@ -13,6 +13,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { getByokHeaders } from "@/lib/byok-client";
 import { getFileKind } from "@/lib/file-types";
 import {
   extractPdfPageTextBoxes,
@@ -187,7 +188,10 @@ export function ImageOcclusionEditor({
 
       const res = await fetch("/api/ai/occlusion", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...getByokHeaders(),
+        },
         body: JSON.stringify({
           ...(imgUrlMatch
             ? {

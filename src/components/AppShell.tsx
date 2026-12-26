@@ -8,17 +8,23 @@ import {
   BookOpen,
   Compass,
   Flame,
+  KeyRound,
   LogOut,
   PenTool,
   Search,
   Settings,
   User as UserIcon,
 } from "lucide-react";
+import { ByokKeyModal } from "@/components/ByokKeyModal";
 import { GlobalSearchModal } from "@/components/GlobalSearchModal";
 import { OnboardingModal } from "@/components/OnboardingModal";
 import { useSpix } from "@/components/SpixContext";
 import { SpixWidget } from "@/components/SpixWidget";
 import { ANNOUNCEMENT_VARIANTS } from "@/lib/announcement-ui";
+import {
+  BYOK_EVENT_NAME,
+  getStoredUserGeminiKey,
+} from "@/lib/byok-client";
 import type { SystemSettings } from "@/lib/system-settings";
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -28,9 +34,26 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { setUserAiAndSpixEnabled } = useSpix();
   const [searchOpen, setSearchOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [byokOpen, setByokOpen] = useState(false);
+  const [byokHasKey, setByokHasKey] = useState(false);
   const [systemSettings, setSystemSettings] = useState<SystemSettings | null>(
     null
   );
+
+  useEffect(() => {
+    const sync = () => {
+      const k = getStoredUserGeminiKey();
+      setByokHasKey(Boolean(k));
+    };
+    const openByok = () => setByokOpen(true);
+    sync();
+    window.addEventListener(BYOK_EVENT_NAME, sync);
+    window.addEventListener("ara-open-byok-modal", openByok);
+    return () => {
+      window.removeEventListener(BYOK_EVENT_NAME, sync);
+      window.removeEventListener("ara-open-byok-modal", openByok);
+    };
+  }, []);
 
   useEffect(() => {
     if (status === "unauthenticated") {
@@ -208,6 +231,24 @@ export function AppShell({ children }: { children: ReactNode }) {
 
           {/* Right Controls */}
           <div className="flex flex-wrap items-center gap-2">
+            {systemSettings?.geminiByokEnabled && (
+              <button
+                type="button"
+                onClick={() => setByokOpen(true)}
+                className={`inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[11px] uppercase tracking-wider transition-colors ${
+                  byokHasKey
+                    ? "border-forest/60 bg-forest/10 text-forest hover:bg-forest hover:text-card"
+                    : "border-border bg-paper text-stone hover:border-ink hover:text-ink"
+                }`}
+                title="Utiliser votre propre clé API Gemini (stockée uniquement dans votre navigateur)"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">
+                  {byokHasKey ? "BYOK ✓" : "Clé Gemini"}
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setOnboardingOpen(true)}
@@ -334,12 +375,20 @@ export function AppShell({ children }: { children: ReactNode }) {
         isOpen={onboardingOpen}
         userName={user?.name}
         classLevel={user?.classLevel}
+        byokEnabled={Boolean(systemSettings?.geminiByokEnabled)}
+        onOpenByok={() => {
+          handleDismissOnboarding();
+          setByokOpen(true);
+        }}
         onComplete={handleDismissOnboarding}
         onClose={handleDismissOnboarding}
       />
 
       {/* Floating Context-Aware Spix Square */}
       <SpixWidget />
+
+      {/* Student BYOK Gemini Key Modal & Tutorial (browser localStorage only) */}
+      <ByokKeyModal isOpen={byokOpen} onClose={() => setByokOpen(false)} />
     </div>
   );
 }

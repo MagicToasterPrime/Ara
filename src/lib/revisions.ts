@@ -2124,7 +2124,9 @@ ${ex4}`;
     });
 
   let parsed: ParsedEnrichmentPayload | null = null;
-  if (geminiReady && geminiMode === "GEMINI_PRIMARY") {
+  if (geminiMode === "GEMINI_ONLY") {
+    parsed = geminiReady ? await tryGemini() : null;
+  } else if (geminiReady && geminiMode === "GEMINI_PRIMARY") {
     parsed = (await tryGemini()) ?? (await tryOllama());
   } else if (geminiReady && geminiMode === "PARALLEL_BOOST") {
     const health = await checkOllamaHealth({ useCache: true });

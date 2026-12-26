@@ -1,5 +1,6 @@
 import http from "node:http";
 import next from "next";
+import { getToken } from "next-auth/jwt";
 import { Server as SocketIOServer } from "socket.io";
 import { prisma } from "./src/lib/prisma";
 import { tickActiveAzureBatchRuns } from "./src/lib/azure-night-pipeline";
@@ -11,7 +12,10 @@ import {
 } from "./src/lib/revisions";
 import type { WhiteboardCollaborator } from "./src/lib/socket-types";
 import { runNightlyOffPeakStudyGeneration } from "./src/lib/studio";
-import { getSystemSettings } from "./src/lib/system-settings";
+import {
+  getSystemSettings,
+  hydrateAdminGeminiKeys,
+} from "./src/lib/system-settings";
 import { getUserAccountMeta } from "./src/lib/user-schema";
 
 if (!process.env.TZ) {
@@ -99,16 +103,47 @@ app.prepare().then(() => {
     },
   });
 
-  io.use((socket, nextMiddleware) => {
+  io.use(async (socket, nextMiddleware) => {
     const cookieHeader = socket.handshake.headers.cookie || "";
-    const hasSessionCookie =
-      /(?:^|;\s*)(?:__Secure-)?(?:authjs|next-auth)\.session-token(?:\.\d+)?=([^;\s]+)/.test(
-        cookieHeader
-      );
-    if (!hasSessionCookie) {
+    const secret = process.env.AUTH_SECRET || process.env.NEXTAUTH_SECRET;
+    if (!secret || !cookieHeader) {
       return nextMiddleware(new Error("Non authentifié"));
     }
-    return nextMiddleware();
+
+    const cookieCandidates = [
+      { name: "__Secure-authjs.session-token", secure: true },
+      { name: "authjs.session-token", secure: false },
+      { name: "__Secure-next-auth.session-token", secure: true },
+      { name: "next-auth.session-token", secure: false },
+    ];
+
+    try {
+      let token = null;
+      for (const candidate of cookieCandidates) {
+        if (!cookieHeader.includes(candidate.name)) continue;
+        token = await getToken({
+          req: { headers: socket.handshake.headers as Record<string, string> },
+          secret,
+          cookieName: candidate.name,
+          salt: candidate.name,
+          secureCookie: candidate.secure,
+        });
+        if (token?.sub) break;
+      }
+
+      if (!token?.sub) {
+        return nextMiddleware(new Error("Session invalide"));
+      }
+
+      socket.data.userId = String(token.sub);
+      socket.data.userName =
+        typeof token.name === "string" && token.name.trim()
+          ? token.name.trim()
+          : "Étudiant";
+      return nextMiddleware();
+    } catch {
+      return nextMiddleware(new Error("Session invalide"));
+    }
   });
 
   globalForSocket.__araSocketIo = io;
@@ -136,19 +171,34 @@ app.prepare().then(() => {
       }) => {
         try {
           const channelId = payload.channelId?.trim();
-          const authorId = payload.authorId?.trim();
-          const content = payload.content?.trim() || "";
-          const attachmentJson = payload.attachmentJson ?? null;
+          // Always derive sender identity from the verified session JWT, never from client payload
+          const authorId =
+            typeof socket.data.userId === "string" ? socket.data.userId : "";
+          const content =
+            typeof payload.content === "string"
+              ? payload.content.trim().slice(0, 4000)
+              : "";
+          const attachmentJson =
+            typeof payload.attachmentJson === "string" &&
+            payload.attachmentJson.length <= 50_000
+              ? payload.attachmentJson
+              : null;
 
           if (!channelId || !authorId || (!content && !attachmentJson)) {
             return;
           }
 
-          const authorRecord = await prisma.user.findUnique({
-            where: { id: authorId },
-            select: { id: true, globalRole: true },
-          });
-          if (!authorRecord) {
+          const [authorRecord, channelRecord] = await Promise.all([
+            prisma.user.findUnique({
+              where: { id: authorId },
+              select: { id: true, globalRole: true },
+            }),
+            prisma.channel.findUnique({
+              where: { id: channelId },
+              select: { id: true },
+            }),
+          ]);
+          if (!authorRecord || !channelRecord) {
             return;
           }
           const authorMeta = await getUserAccountMeta(authorId);
@@ -207,10 +257,18 @@ app.prepare().then(() => {
         }
 
         const roomMap = whiteboardPresence.get(whiteboardId)!;
+        const verifiedUserId =
+          typeof socket.data.userId === "string"
+            ? socket.data.userId
+            : socket.id;
+        const verifiedUserName =
+          typeof socket.data.userName === "string"
+            ? socket.data.userName
+            : payload.userName || "Étudiant";
         roomMap.set(socket.id, {
           socketId: socket.id,
-          userId: payload.userId || socket.id,
-          userName: payload.userName || "Étudiant",
+          userId: verifiedUserId,
+          userName: verifiedUserName,
           color: payload.color || "#3D6B99",
         });
 
@@ -245,10 +303,19 @@ app.prepare().then(() => {
         const whiteboardId = payload.whiteboardId?.trim();
         if (!whiteboardId) return;
 
+        const verifiedUserId =
+          typeof socket.data.userId === "string"
+            ? socket.data.userId
+            : socket.id;
+        const verifiedUserName =
+          typeof socket.data.userName === "string"
+            ? socket.data.userName
+            : payload.userName || "Étudiant";
+
         socket.to(`whiteboard:${whiteboardId}`).emit("whiteboard-remote-cursor", {
           socketId: socket.id,
-          userId: payload.userId || socket.id,
-          userName: payload.userName || "Étudiant",
+          userId: verifiedUserId,
+          userName: verifiedUserName,
           color: payload.color || "#3D6B99",
           x: Number(payload.x ?? 0),
           y: Number(payload.y ?? 0),
@@ -265,10 +332,15 @@ app.prepare().then(() => {
       }) => {
         const whiteboardId = payload.whiteboardId?.trim();
         if (!whiteboardId || typeof payload.snapshot !== "string") return;
+        if (payload.snapshot.length > 5 * 1024 * 1024) return;
+        const verifiedUserId =
+          typeof socket.data.userId === "string"
+            ? socket.data.userId
+            : socket.id;
 
         socket.to(`whiteboard:${whiteboardId}`).emit("whiteboard-remote-update", {
           whiteboardId,
-          userId: payload.userId || socket.id,
+          userId: verifiedUserId,
           snapshot: payload.snapshot,
         });
       }
@@ -290,6 +362,7 @@ app.prepare().then(() => {
 
   httpServer.listen(port, hostname, () => {
     console.log(`> Ara prêt sur http://localhost:${port}`);
+    void hydrateAdminGeminiKeys().catch(() => null);
 
     if (!globalForSocket.__araNightlyWorkerStarted) {
       globalForSocket.__araNightlyWorkerStarted = true;

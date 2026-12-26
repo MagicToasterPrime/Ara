@@ -31,6 +31,7 @@ import {
   buildSummaryMarkdownExport,
 } from "@/lib/artifact-export";
 import { isRevisionQuestionCorrect } from "@/lib/question-grading";
+import { sanitizeSvg, sanitizeUrl } from "@/lib/sanitize";
 import type {
   RevisionAnswerValue,
   RevisionQuestion,
@@ -89,10 +90,12 @@ function renderMarkdownBlocks(text: string): ReactNode {
       {segments.map((seg, idx) => {
         const imgMatch = seg.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
         if (imgMatch) {
+          const safeUrl = sanitizeUrl(imgMatch[2]);
+          if (!safeUrl) return null;
           return (
             <QuestionVisualFigure
               key={`img-${idx}`}
-              imageUrl={imgMatch[2]}
+              imageUrl={safeUrl}
               caption={imgMatch[1] || undefined}
             />
           );
@@ -153,7 +156,15 @@ function buildPrintableSummaryHtml(title: string, summary: SummaryPayload): stri
               const textHtml = c.text
                 ? `<p>${formatInlineToHtml(c.text)}</p>`
                 : "";
-              return `<div class="callout">
+              const calloutClass =
+                c.type === "CRITICAL_DATA"
+                  ? "callout callout-critical"
+                  : c.type === "DIFF_DIAG"
+                  ? "callout callout-diff"
+                  : c.type === "SPECIES_NUANCE"
+                  ? "callout callout-species"
+                  : "callout";
+              return `<div class="${calloutClass}">
                 <div class="callout-title">${escapeHtml(c.icon || "💡")} ${escapeHtml(
                 c.title
               )} :</div>
@@ -198,12 +209,28 @@ function buildPrintableSummaryHtml(title: string, summary: SummaryPayload): stri
                 </table>`
               : "";
 
+          const figuresHtml =
+            sub.figures && sub.figures.length > 0
+              ? `<div class="figures">${sub.figures
+                  .map((fig) => {
+                    const safeFigUrl = sanitizeUrl(fig.imageUrl);
+                    if (!safeFigUrl) return "";
+                    return `<figure><img src="${escapeHtml(
+                      safeFigUrl
+                    )}" alt="${escapeHtml(fig.caption || "Illustration")}" /><figcaption>${escapeHtml(
+                      fig.caption || ""
+                    )}${fig.pageNumber ? ` (P.${fig.pageNumber})` : ""}</figcaption></figure>`;
+                  })
+                  .join("")}</div>`
+              : "";
+
           return `<div class="subsection">
             <h3>${escapeHtml(sub.icon || "📌")} ${escapeHtml(sub.title)}</h3>
             ${sub.intro ? `<p class="intro">${formatInlineToHtml(sub.intro)}</p>` : ""}
             ${calloutsHtml}
             ${bulletsHtml}
             ${tableHtml}
+            ${figuresHtml}
           </div>`;
         })
         .join("");
@@ -286,7 +313,7 @@ function buildPrintableSummaryHtml(title: string, summary: SummaryPayload): stri
 <style>
   @page { margin: 16mm 15mm; }
   body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #1e293b; line-height: 1.5; font-size: 10.5pt; margin: 0; padding: 0; }
-  .top-bar { border-bottom: 3px solid #4f46e5; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; font-size: 9pt; color: #64748b; }
+  .top-bar { border-bottom: 3px solid #1a1916; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; font-size: 9pt; color: #64748b; }
   h1 { font-size: 19pt; font-weight: 800; color: #0f172a; margin: 6px 0 12px; border-bottom: 1px solid #cbd5e1; padding-bottom: 8px; }
   .overview { font-size: 10pt; color: #475569; margin: 0 0 12px; }
   .toc { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; padding: 8px 14px; margin-bottom: 16px; font-size: 9.5pt; }
@@ -301,6 +328,13 @@ function buildPrintableSummaryHtml(title: string, summary: SummaryPayload): stri
   .subsection { margin-bottom: 12px; }
   h3 { font-size: 11pt; font-weight: 700; color: #3b5bdb; margin: 10px 0 6px; break-after: avoid; page-break-after: avoid; }
   .callout { background: #fef9e7; border-left: 3px solid #d99b26; border-radius: 4px; padding: 9px 12px; margin: 8px 0; break-inside: avoid; page-break-inside: avoid; }
+  .callout-critical { background: #fdf2f3; border-left-color: #c83e4d; }
+  .callout-diff { background: #eef4fa; border-left-color: #3d6b99; }
+  .callout-species { background: #f1f8f3; border-left-color: #2d6a4f; }
+  .figures { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 10px 0; }
+  figure { margin: 0; border: 1px solid #cbd5e1; padding: 4px; break-inside: avoid; page-break-inside: avoid; }
+  figure img { width: 100%; height: auto; display: block; }
+  figcaption { font-size: 8pt; color: #475569; margin-top: 3px; }
   .callout-title { font-weight: 700; color: #0f172a; margin-bottom: 4px; }
   ul, ol { margin: 5px 0 8px 20px; padding: 0; }
   li { margin-bottom: 3.5px; }
@@ -734,7 +768,7 @@ export function StudioArtifactViewer({
             </button>
             <button
               type="button"
-              onClick={() => handleCopySvg(content.svg)}
+              onClick={() => handleCopySvg(sanitizeSvg(content.svg))}
               className="inline-flex items-center gap-1 border border-border bg-card px-2 py-1 font-mono text-[10px] uppercase tracking-wider text-ink hover:border-ink"
             >
               <Copy className="h-3 w-3" />
@@ -762,7 +796,7 @@ export function StudioArtifactViewer({
         >
           <div
             className="mx-auto w-full max-w-[920px]"
-            dangerouslySetInnerHTML={{ __html: content.svg }}
+            dangerouslySetInnerHTML={{ __html: sanitizeSvg(content.svg) }}
           />
         </div>
       </div>

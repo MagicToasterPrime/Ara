@@ -1,3 +1,5 @@
+import { getByokHeaders } from "@/lib/byok-client";
+
 export interface StudioStreamDoneEvent<TArtifact = unknown> {
   artifact?: TArtifact;
   autoPublishedFirst?: boolean;
@@ -21,7 +23,10 @@ export async function requestStudioArtifactStream<TArtifact = unknown>(
 }> {
   const res = await fetch("/api/studio", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...getByokHeaders(),
+    },
     body: JSON.stringify({ ...payload, streamProgress: true }),
   });
 

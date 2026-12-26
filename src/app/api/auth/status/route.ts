@@ -1,9 +1,18 @@
 import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit, getClientIp } from "@/lib/security";
 import { ensureUserAccountSchema, getUserAccountMeta } from "@/lib/user-schema";
 
 export async function POST(req: Request) {
+  const rl = checkRateLimit(`auth-status:${getClientIp(req)}`, 15, 5 * 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { status: "RATE_LIMITED" },
+      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+    );
+  }
+
   try {
     await ensureUserAccountSchema();
     const body = (await req.json()) as {

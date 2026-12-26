@@ -3,6 +3,7 @@ import { getCurrentUser } from "@/lib/auth";
 import {
   getGeminiFreeStatus,
   isGeminiFreeEnabled,
+  isGeminiOnlyMode,
 } from "@/lib/gemini-free";
 import { checkOllamaHealth } from "@/lib/ollama";
 import { prisma } from "@/lib/prisma";
@@ -20,14 +21,18 @@ import {
 } from "@/lib/studio";
 import { clearSystemErrors } from "@/lib/system-logger";
 import {
+  clearAdminGeminiKeys,
   getSystemSettings,
+  hydrateAdminGeminiKeys,
   normalizeInviteCode,
+  saveAdminGeminiKeys,
   updateSystemSettings,
   type GeminiFallbackMode,
   type SiteAnnouncementType,
 } from "@/lib/system-settings";
 
 async function buildAdminQueueResponse(notice?: string) {
+  await hydrateAdminGeminiKeys();
   const [queue, dailyQuiz] = await Promise.all([
     getBackgroundQueueSnapshot(),
     getSharedDailyQuizMetaForToday(),
@@ -86,6 +91,9 @@ export async function POST(req: Request) {
         | "CLEAR_ERROR_LOGS";
       enabled?: boolean;
       mode?: GeminiFallbackMode;
+      byokEnabled?: boolean;
+      adminGeminiKeys?: string;
+      clearAdminGeminiKeys?: boolean;
       announcementType?: SiteAnnouncementType;
       announcementMessage?: string;
       inviteCode?: string;
@@ -97,48 +105,98 @@ export async function POST(req: Request) {
     const documentId = body.documentId?.trim() || undefined;
 
     if (action === "UPDATE_GEMINI_FALLBACK") {
+      await hydrateAdminGeminiKeys();
       const validMode: GeminiFallbackMode | undefined =
         body.mode === "FALLBACK_ONLY" ||
         body.mode === "PARALLEL_BOOST" ||
-        body.mode === "GEMINI_PRIMARY"
+        body.mode === "GEMINI_PRIMARY" ||
+        body.mode === "GEMINI_ONLY"
           ? body.mode
           : undefined;
+
+      const notices: string[] = [];
+
+      if (body.clearAdminGeminiKeys) {
+        await clearAdminGeminiKeys();
+        notices.push("Clés Gemini DB supprimées.");
+      } else if (typeof body.adminGeminiKeys === "string" && body.adminGeminiKeys.trim()) {
+        const parsedKeys = body.adminGeminiKeys
+          .split(/[\s,;]+/)
+          .map((k) => k.trim())
+          .filter((k) => k.length >= 10);
+        if (parsedKeys.length === 0) {
+          return NextResponse.json(
+            { error: "Aucune clé API valide détectée (10 caractères min.)." },
+            { status: 400 }
+          );
+        }
+        const saved = await saveAdminGeminiKeys(parsedKeys);
+        notices.push(`${saved.length} clé(s) Gemini enregistrée(s) et chiffrée(s) en base.`);
+      }
+
       const updated = await updateSystemSettings({
         ...(typeof body.enabled === "boolean"
           ? { geminiFallbackEnabled: body.enabled }
           : {}),
         ...(validMode ? { geminiFallbackMode: validMode } : {}),
+        ...(typeof body.byokEnabled === "boolean"
+          ? { geminiByokEnabled: body.byokEnabled }
+          : {}),
       });
+
       const modeLabel =
-        updated.geminiFallbackMode === "GEMINI_PRIMARY"
+        updated.geminiFallbackMode === "GEMINI_ONLY"
+          ? "Gemini Only (zéro Ollama)"
+          : updated.geminiFallbackMode === "GEMINI_PRIMARY"
           ? "Gemini prioritaire"
           : updated.geminiFallbackMode === "PARALLEL_BOOST"
           ? "Boost parallèle (Ollama + Gemini)"
           : "Fallback auto";
-      const notice = updated.geminiFallbackEnabled
-        ? `Fallback Gemini gratuit activé (${modeLabel}).`
-        : "Fallback Gemini gratuit désactivé.";
-      return NextResponse.json(await buildAdminQueueResponse(notice));
+
+      if (typeof body.byokEnabled === "boolean") {
+        notices.push(
+          updated.geminiByokEnabled
+            ? "Mode BYOK (étudiants) activé."
+            : "Mode BYOK (étudiants) désactivé."
+        );
+      }
+      if (typeof body.enabled === "boolean" || validMode) {
+        notices.push(
+          updated.geminiFallbackEnabled
+            ? `Moteur Gemini actif (${modeLabel}).`
+            : "Moteur Gemini désactivé."
+        );
+      }
+
+      return NextResponse.json(
+        await buildAdminQueueResponse(notices.join(" ") || "Configuration Gemini mise à jour.")
+      );
     }
 
     if (action === "TOGGLE_24H") {
       const enabled = Boolean(body.enabled);
+      await hydrateAdminGeminiKeys();
       const updated = await updateSystemSettings({ continuousGeneration24h: enabled });
 
       let notice: string | undefined;
       if (enabled) {
-        const health = await checkOllamaHealth();
+        const geminiOnly = isGeminiOnlyMode(updated);
         const geminiReady = isGeminiFreeEnabled(updated);
-        if (health.online || geminiReady) {
+        const health = geminiOnly ? { online: false, host: "gemini-only" } : await checkOllamaHealth();
+        if (geminiOnly ? geminiReady : health.online || geminiReady) {
           void runNightlyOffPeakStudyGeneration({
             mode: "CONTINUOUS_24H",
           });
           await new Promise((resolve) => setTimeout(resolve, 80));
-          notice = health.online
+          notice = geminiOnly
+            ? "Mode 24h/24 activé en mode Gemini Only (zéro Ollama)."
+            : health.online
             ? "Mode génération continue 24h/24 activé. La file d'indexation et de contenus IA tourne en continu."
             : "Mode 24h/24 activé via fallback Gemini gratuit (Ollama hors-ligne).";
         } else {
-          notice = `Mode 24h/24 enregistré, mais Ollama est hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et Gemini non configuré.`;
+          notice = geminiOnly
+            ? "Mode 24h/24 enregistré, mais aucune clé API Gemini n'est configurée."
+            : `Mode 24h/24 enregistré, mais Ollama est hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et Gemini non configuré.`;
         }
       } else {
         requestStopContinuous24hIfOutsideOffPeak();
@@ -271,13 +329,19 @@ export async function POST(req: Request) {
         );
       }
 
-      const health = await checkOllamaHealth();
+      await hydrateAdminGeminiKeys();
+      const geminiOnly = isGeminiOnlyMode(settings);
       const geminiReady = isGeminiFreeEnabled(settings);
+      const health = geminiOnly
+        ? { online: false, host: "gemini-only" }
+        : await checkOllamaHealth();
       if (!health.online && !geminiReady) {
         return NextResponse.json(
           {
             error: "OLLAMA_OFFLINE",
-            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et fallback Gemini non configuré.`,
+            message: geminiOnly
+              ? "Mode Gemini Only actif mais aucune clé API Gemini n'est configurée."
+              : `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}) et fallback Gemini non configuré.`,
           },
           { status: 503 }
         );
@@ -289,7 +353,9 @@ export async function POST(req: Request) {
 
       return NextResponse.json(
         await buildAdminQueueResponse(
-          health.online
+          geminiOnly
+            ? "Génération du quiz journalier lancée via Gemini Only."
+            : health.online
             ? "Génération d'un nouveau quiz journalier lancée en arrière-plan (20 questions · 5 chapitres aléatoires)."
             : "Génération du quiz journalier lancée via fallback Gemini gratuit (Ollama hors-ligne)."
         )
@@ -311,11 +377,22 @@ export async function POST(req: Request) {
         );
       }
 
+      await hydrateAdminGeminiKeys();
       const [health, settings] = await Promise.all([
         checkOllamaHealth(),
         getSystemSettings(),
       ]);
+      const geminiOnly = isGeminiOnlyMode(settings);
       const geminiReady = isGeminiFreeEnabled(settings);
+      if (geminiOnly && !geminiReady) {
+        return NextResponse.json(
+          {
+            error: "GEMINI_NOT_CONFIGURED",
+            message: "Mode Gemini Only actif mais aucune clé API Gemini n'est configurée.",
+          },
+          { status: 503 }
+        );
+      }
       if (!health.online && !geminiReady) {
         return NextResponse.json(
           {
@@ -346,7 +423,9 @@ export async function POST(req: Request) {
       await new Promise((resolve) => setTimeout(resolve, 60));
       return NextResponse.json(
         await buildAdminQueueResponse(
-          health.online
+          geminiOnly
+            ? "Régénération ciblée lancée via Gemini Only."
+            : health.online
             ? "Régénération ciblée du document lancée en arrière-plan (Fiche, Flashcards, Quiz)."
             : "Régénération ciblée lancée via fallback Gemini gratuit (Ollama hors-ligne)."
         )
@@ -363,21 +442,30 @@ export async function POST(req: Request) {
       action === "START_INDEXING" ||
       action === "START_AI"
     ) {
+      await hydrateAdminGeminiKeys();
       const [health, settings] = await Promise.all([
         checkOllamaHealth(),
         getSystemSettings(),
       ]);
+      const geminiOnly = isGeminiOnlyMode(settings);
       const geminiReady = isGeminiFreeEnabled(settings);
       const canUseGeminiForAction = action !== "START_INDEXING" && geminiReady;
+      if (action === "START_INDEXING" && !health.online) {
+        return NextResponse.json(
+          {
+            error: "OLLAMA_OFFLINE",
+            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}). Ollama est requis pour les embeddings pgvector.`,
+          },
+          { status: 503 }
+        );
+      }
       if (!health.online && !canUseGeminiForAction) {
         return NextResponse.json(
           {
             error: "OLLAMA_OFFLINE",
-            message: `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}).${
-              action === "START_INDEXING"
-                ? " Ollama est requis pour les embeddings pgvector."
-                : " Configurez GEMINI_API_KEY pour le fallback gratuit."
-            }`,
+            message: geminiOnly
+              ? "Mode Gemini Only actif mais aucune clé API Gemini n'est configurée."
+              : `Serveur Ollama hors-ligne (${health.host.replace(/^https?:\/\//, "")}). Configurez GEMINI_API_KEY pour le fallback gratuit.`,
           },
           { status: 503 }
         );
@@ -400,7 +488,9 @@ export async function POST(req: Request) {
 
       // Short yield so the worker sets isRunning=true before returning the snapshot
       await new Promise((resolve) => setTimeout(resolve, 60));
-      const notice = !health.online
+      const notice = geminiOnly
+        ? "File IA lancée via Gemini Only (zéro Ollama)."
+        : !health.online
         ? "File IA lancée via fallback Gemini gratuit (Ollama hors-ligne)."
         : undefined;
       return NextResponse.json(await buildAdminQueueResponse(notice));

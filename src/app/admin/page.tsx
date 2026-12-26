@@ -249,6 +249,7 @@ export default function AdminPage() {
   const [geminiStatus, setGeminiStatus] = useState<GeminiFreeStatus | null>(
     null
   );
+  const [adminGeminiKeysDraft, setAdminGeminiKeysDraft] = useState("");
   const queueFetchInFlightRef = useRef(false);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [queueError, setQueueError] = useState<string | null>(null);
@@ -536,6 +537,9 @@ export default function AdminPage() {
   async function handleUpdateGeminiFallback(patch: {
     enabled?: boolean;
     mode?: GeminiFallbackMode;
+    byokEnabled?: boolean;
+    adminGeminiKeys?: string;
+    clearAdminGeminiKeys?: boolean;
   }) {
     setSettingsBusy("GEMINI_FALLBACK");
     setQueueError(null);
@@ -550,6 +554,11 @@ export default function AdminPage() {
             ? { enabled: patch.enabled }
             : {}),
           ...(patch.mode ? { mode: patch.mode } : {}),
+          ...(typeof patch.byokEnabled === "boolean"
+            ? { byokEnabled: patch.byokEnabled }
+            : {}),
+          ...(patch.adminGeminiKeys ? { adminGeminiKeys: patch.adminGeminiKeys } : {}),
+          ...(patch.clearAdminGeminiKeys ? { clearAdminGeminiKeys: true } : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -565,8 +574,18 @@ export default function AdminPage() {
         );
         return;
       }
-      if (data.queue) setQueue(data.queue);
+      if (data.queue) {
+        setQueue(data.queue);
+        if (typeof window !== "undefined" && data.queue.settings) {
+          window.dispatchEvent(
+            new CustomEvent("ara-system-settings-updated", {
+              detail: data.queue.settings,
+            })
+          );
+        }
+      }
       if (data.gemini) setGeminiStatus(data.gemini);
+      if (patch.adminGeminiKeys) setAdminGeminiKeysDraft("");
       if (data.notice) setQueueNotice(data.notice);
     } finally {
       setSettingsBusy(null);
@@ -1526,6 +1545,7 @@ export default function AdminPage() {
               {queue && (() => {
                 const effGemini = geminiStatus || health?.gemini || null;
                 const gemEnabled = Boolean(queue.settings.geminiFallbackEnabled);
+                const gemByokEnabled = Boolean(queue.settings.geminiByokEnabled);
                 const gemMode: GeminiFallbackMode =
                   queue.settings.geminiFallbackMode || "FALLBACK_ONLY";
                 const gemConfigured = Boolean(effGemini?.configured);
@@ -1535,7 +1555,9 @@ export default function AdminPage() {
                     className="border border-border bg-card p-4"
                     style={{
                       borderTop: `3px solid ${
-                        gemConfigured && gemEnabled && gemEnvOn
+                        gemMode === "GEMINI_ONLY" && gemEnabled
+                          ? "#3B7A57"
+                          : gemConfigured && gemEnabled && gemEnvOn
                           ? "#3D6B99"
                           : "#DCDAD3"
                       }`,
@@ -1544,7 +1566,7 @@ export default function AdminPage() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-mono text-xs font-bold uppercase tracking-wider text-ink">
                         <Zap className="h-3.5 w-3.5 text-[#3D6B99]" />
-                        <span>FALLBACK GEMINI (API GRATUITE)</span>
+                        <span>MOTEUR GEMINI (API GRATUITE &amp; BYOK)</span>
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
                         <span
@@ -1556,10 +1578,27 @@ export default function AdminPage() {
                         >
                           {gemConfigured
                             ? gemEnvOn
-                              ? `CLÉ CONFIGURÉE (${effGemini?.keyCount ?? 1})`
+                              ? `${effGemini?.keyCount ?? 1} CLÉ(S) ACTIVE(S)`
                               : "BLOQUÉ (.ENV)"
-                            : "CLÉ ABSENTE (.ENV)"}
+                            : "AUCUNE CLÉ SERVEUR"}
                         </span>
+                        <button
+                          type="button"
+                          disabled={settingsBusy !== null}
+                          onClick={() =>
+                            void handleUpdateGeminiFallback({
+                              byokEnabled: !gemByokEnabled,
+                            })
+                          }
+                          className={`inline-flex items-center gap-1 border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-wider disabled:opacity-50 ${
+                            gemByokEnabled
+                              ? "border-forest bg-forest/15 text-forest hover:bg-forest hover:text-card"
+                              : "border-border bg-paper text-stone hover:border-ink hover:text-ink"
+                          }`}
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          <span>{gemByokEnabled ? "BYOK : ACTIF" : "BYOK : OFF"}</span>
+                        </button>
                         <button
                           type="button"
                           disabled={settingsBusy !== null}
@@ -1584,7 +1623,7 @@ export default function AdminPage() {
                       </div>
                     </div>
 
-                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                       {(
                         [
                           {
@@ -1602,6 +1641,11 @@ export default function AdminPage() {
                             label: "Gemini prioritaire",
                             sub: "Ollama en secours",
                           },
+                          {
+                            id: "GEMINI_ONLY" as const,
+                            label: "Gemini Only",
+                            sub: "Seul Gemini génère (0 Ollama)",
+                          },
                         ]
                       ).map((opt) => (
                         <button
@@ -1609,11 +1653,16 @@ export default function AdminPage() {
                           type="button"
                           disabled={settingsBusy !== null}
                           onClick={() =>
-                            void handleUpdateGeminiFallback({ mode: opt.id })
+                            void handleUpdateGeminiFallback({
+                              enabled: true,
+                              mode: opt.id,
+                            })
                           }
                           className={`border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
                             gemMode === opt.id
-                              ? "border-ink bg-pinned text-ink"
+                              ? opt.id === "GEMINI_ONLY"
+                                ? "border-forest bg-forest/15 text-ink"
+                                : "border-ink bg-pinned text-ink"
                               : "border-border bg-paper text-stone hover:border-ink"
                           }`}
                         >
@@ -1625,12 +1674,71 @@ export default function AdminPage() {
                       ))}
                     </div>
 
+                    {/* Server-side Encrypted Admin Key Manager */}
+                    <div className="mt-3 space-y-2 border-t border-border pt-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-stone">
+                          Clés serveur (chiffrées AES-256-GCM en base ou .env)
+                        </span>
+                        {effGemini && effGemini.maskedKeys?.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {effGemini.maskedKeys.map((mk) => (
+                              <span
+                                key={mk}
+                                className="border border-border bg-paper px-1.5 py-0.5 font-mono text-[9px] text-ink"
+                              >
+                                {mk}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="password"
+                          value={adminGeminiKeysDraft}
+                          onChange={(e) => setAdminGeminiKeysDraft(e.target.value)}
+                          placeholder="Coller 1 ou plusieurs clés (séparées par virgule)..."
+                          autoComplete="off"
+                          className="min-w-[240px] flex-1 border border-border bg-paper px-3 py-1.5 font-mono text-xs text-ink focus:border-ink focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            settingsBusy !== null || !adminGeminiKeysDraft.trim()
+                          }
+                          onClick={() =>
+                            void handleUpdateGeminiFallback({
+                              adminGeminiKeys: adminGeminiKeysDraft.trim(),
+                            })
+                          }
+                          className="border border-ink bg-ink px-3 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-card hover:bg-ink/90 disabled:opacity-50"
+                        >
+                          Enregistrer clés
+                        </button>
+                        {Boolean(effGemini?.adminKeyCount && effGemini.adminKeyCount > 0) && (
+                          <button
+                            type="button"
+                            disabled={settingsBusy !== null}
+                            onClick={() =>
+                              void handleUpdateGeminiFallback({
+                                clearAdminGeminiKeys: true,
+                              })
+                            }
+                            className="border border-carmine/60 bg-carmine/10 px-3 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-carmine hover:bg-carmine hover:text-card disabled:opacity-50"
+                          >
+                            Vider clés DB ({effGemini?.adminKeyCount})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2.5 font-mono text-[10px] uppercase tracking-wider text-stone">
                       {gemConfigured && effGemini ? (
                         <>
                           <span>
                             {effGemini.requestsToday} appel(s) ·{" "}
-                            {effGemini.rateLimitHits} 429
+                            {effGemini.rateLimitHits} 429 · .env: {effGemini.envKeyCount ?? 0} · DB: {effGemini.adminKeyCount ?? 0}
                             {effGemini.perModelRequests &&
                             Object.keys(effGemini.perModelRequests).length > 0
                               ? ` · ${Object.entries(effGemini.perModelRequests)
@@ -1648,10 +1756,9 @@ export default function AdminPage() {
                         </>
                       ) : (
                         <span>
-                          Ajoutez <code className="text-ink">GEMINI_API_KEY</code>{" "}
-                          dans <code className="text-ink">.env</code> (plusieurs
-                          clés séparées par des virgules acceptées) puis relancez{" "}
-                          <code className="text-ink">ara</code>.
+                          Ajoutez une clé ici (chiffrée DB) ou via{" "}
+                          <code className="text-ink">GEMINI_API_KEY</code> dans{" "}
+                          <code className="text-ink">.env</code>.
                         </span>
                       )}
                     </div>

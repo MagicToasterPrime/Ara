@@ -40,7 +40,8 @@ export function resolveDocumentFilePath(localPath: string): string {
     ? path.resolve(localPath)
     : path.resolve(process.cwd(), localPath);
 
-  if (!resolved.startsWith(uploadDir)) {
+  const rel = path.relative(uploadDir, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
     throw new Error("Accès fichier hors du répertoire de stockage autorisé");
   }
   return resolved;

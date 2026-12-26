@@ -145,6 +145,7 @@ if [[ "${CPU_CORES}" -ge 6 ]] && [[ "${TOTAL_RAM_MB:-0}" -ge 14000 ]]; then
   TARGET_OLLAMA_BATCH=1024
 fi
 
+PASSED_GEMINI_KEYS="$(printf '%s' "${GEMINI_API_KEY:-}" | tr -d '\r\n"'\'' ')"
 if [[ ! -f "${APP_DIR}/.env" ]]; then
   PG_PASS="$(openssl rand -hex 32)"
   AUTH_SEC="$(openssl rand -hex 32)"
@@ -167,9 +168,9 @@ OLLAMA_NUM_BATCH="${TARGET_OLLAMA_BATCH}"
 OLLAMA_NUM_CTX="6144"
 OLLAMA_KEEP_ALIVE="30m"
 OLLAMA_TIMEOUT_MS="1200000"
-GEMINI_API_KEY=""
+GEMINI_API_KEY="${PASSED_GEMINI_KEYS}"
 GEMINI_FALLBACK_ENABLED="true"
-GEMINI_RPM_LIMIT="12"
+GEMINI_RPM_LIMIT="14"
 UPLOAD_DIR="./storage/uploads"
 PORT="3000"
 EOF
@@ -182,6 +183,22 @@ else
   fi
   if ! grep -q '^AUTH_TRUST_HOST=' "${APP_DIR}/.env"; then
     echo 'AUTH_TRUST_HOST="true"' >> "${APP_DIR}/.env"
+  fi
+  if [[ -n "${PASSED_GEMINI_KEYS}" ]]; then
+    if grep -q '^GEMINI_API_KEY=' "${APP_DIR}/.env"; then
+      sed -i "s#^GEMINI_API_KEY=.*#GEMINI_API_KEY=\"${PASSED_GEMINI_KEYS}\"#" "${APP_DIR}/.env"
+    else
+      echo "GEMINI_API_KEY=\"${PASSED_GEMINI_KEYS}\"" >> "${APP_DIR}/.env"
+    fi
+    if ! grep -q '^GEMINI_FALLBACK_ENABLED=' "${APP_DIR}/.env"; then
+      echo 'GEMINI_FALLBACK_ENABLED="true"' >> "${APP_DIR}/.env"
+    else
+      sed -i 's#^GEMINI_FALLBACK_ENABLED=.*#GEMINI_FALLBACK_ENABLED="true"#' "${APP_DIR}/.env"
+    fi
+    if ! grep -q '^GEMINI_RPM_LIMIT=' "${APP_DIR}/.env"; then
+      echo 'GEMINI_RPM_LIMIT="14"' >> "${APP_DIR}/.env"
+    fi
+    log_ok "Clés Gemini enregistrées dans .env (chmod 600, hors Git)."
   fi
   log_ok "Fichier .env existant conservé et NEXTAUTH_URL mis à jour (${TARGET_NEXTAUTH_URL})."
 fi

@@ -171,10 +171,20 @@ export async function PATCH(
       nextIsIntegrated = false;
     }
 
+    if (
+      typeof body.snapshotData === "string" &&
+      body.snapshotData.length > 5 * 1024 * 1024
+    ) {
+      return NextResponse.json(
+        { error: "Tableau blanc trop volumineux (max 5 Mo)." },
+        { status: 413 }
+      );
+    }
+
     const updated = await prisma.whiteboard.update({
       where: { id: params.id },
       data: {
-        ...(body.title?.trim() ? { title: body.title.trim() } : {}),
+        ...(body.title?.trim() ? { title: body.title.trim().slice(0, 160) } : {}),
         ...(body.ueId !== undefined ? { ueId: targetUeId } : {}),
         ...(body.isPublic !== undefined || body.isIntegrated !== undefined
           ? { isPublic: nextIsPublic, isIntegrated: nextIsIntegrated }

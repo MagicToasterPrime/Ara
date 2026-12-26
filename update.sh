@@ -42,6 +42,9 @@ main() {
     APP_USER="ubuntu"
   fi
 
+  # Capture optionnelle des clés Gemini passées via env (ex: GEMINI_API_KEY="k1,k2" sudo -E bash update.sh)
+  local PASSED_GEMINI_KEYS="${GEMINI_API_KEY:-}"
+
   cd "${APP_DIR}"
   log_info "Mise à jour d'Ara dans : ${APP_DIR} (utilisateur : ${APP_USER})"
 
@@ -179,6 +182,23 @@ main() {
   fi
   if ! grep -q '^GEMINI_FALLBACK_ENABLED=' "${APP_DIR}/.env"; then
     echo 'GEMINI_FALLBACK_ENABLED="true"' >> "${APP_DIR}/.env"
+  fi
+  if ! grep -q '^GEMINI_RPM_LIMIT=' "${APP_DIR}/.env"; then
+    echo 'GEMINI_RPM_LIMIT="14"' >> "${APP_DIR}/.env"
+  fi
+  if [[ -n "${PASSED_GEMINI_KEYS}" ]]; then
+    local CLEAN_GEMINI_KEYS
+    CLEAN_GEMINI_KEYS="$(printf '%s' "${PASSED_GEMINI_KEYS}" | tr -d '\r\n"'\'' ')"
+    if [[ -n "${CLEAN_GEMINI_KEYS}" ]]; then
+      if grep -q '^GEMINI_API_KEY=' "${APP_DIR}/.env"; then
+        sed -i "s#^GEMINI_API_KEY=.*#GEMINI_API_KEY=\"${CLEAN_GEMINI_KEYS}\"#" "${APP_DIR}/.env"
+      else
+        echo "GEMINI_API_KEY=\"${CLEAN_GEMINI_KEYS}\"" >> "${APP_DIR}/.env"
+      fi
+      sed -i 's#^GEMINI_FALLBACK_ENABLED=.*#GEMINI_FALLBACK_ENABLED="true"#' "${APP_DIR}/.env"
+      chmod 600 "${APP_DIR}/.env"
+      log_ok "Clés Gemini enregistrées dans .env (chmod 600, hors Git)."
+    fi
   fi
 
   # Optimisation Ollama : parallélisme adapté à la VM, flash attention + KV cache q8_0, auto-restart
@@ -388,9 +408,15 @@ EOF
   else
     log_warn "Service redémarré mais réponse HTTP lente — vérifiez : sudo journalctl -u ara -n 40 --no-pager"
   fi
+  local GEMINI_KEY_COUNT=0
+  if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+    GEMINI_KEY_COUNT="$(printf '%s' "${GEMINI_API_KEY}" | tr ',;' '\n' | awk 'length($0) >= 10 {c++} END {print c+0}')"
+  fi
+
   echo "  Commit déployé : ${COMMIT_INFO}"
   echo "  URL publique   : ${NEXTAUTH_URL:-http://127.0.0.1:${APP_PORT}}"
   echo "  Service local  : 127.0.0.1:${APP_PORT} ($(systemctl is-active ara || true))"
+  echo "  Clés Gemini    : ${GEMINI_KEY_COUNT} dans .env (+ clés DB éventuelles dans /admin)"
   echo "======================================================================"
 }
 

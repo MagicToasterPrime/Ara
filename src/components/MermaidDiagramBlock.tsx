@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useState } from "react";
 import { Maximize2, X } from "lucide-react";
+import { sanitizeSvg } from "@/lib/sanitize";
 
 interface MermaidDiagramBlockProps {
   title?: string;
@@ -35,7 +36,7 @@ export function MermaidDiagramBlock({ title, code }: MermaidDiagramBlockProps) {
           cleanCode
         );
         if (active) {
-          setSvgHtml(svg);
+          setSvgHtml(sanitizeSvg(svg));
           setRenderError(false);
         }
       } catch {

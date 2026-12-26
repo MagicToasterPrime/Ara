@@ -7,6 +7,8 @@ import {
 } from "@/lib/course-images";
 import {
   isGeminiFreeEnabled,
+  isGeminiOnlyMode,
+  runWithUserGeminiKey,
   streamGeminiFreeChat,
 } from "@/lib/gemini-free";
 import {
@@ -23,7 +25,10 @@ import {
   resolveOllamaVisionModel,
   withOllamaLock,
 } from "@/lib/ollama";
-import { getSystemSettings } from "@/lib/system-settings";
+import {
+  getSystemSettings,
+  hydrateAdminGeminiKeys,
+} from "@/lib/system-settings";
 
 export const dynamic = "force-dynamic";
 
@@ -58,6 +63,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
+  await hydrateAdminGeminiKeys();
   const settings = await getSystemSettings();
   if (!settings.userAiAndSpixEnabled) {
     return NextResponse.json(
@@ -70,8 +76,35 @@ export async function POST(req: Request) {
     );
   }
 
-  const health = await checkOllamaHealth();
+  const rawByokHeader = settings.geminiByokEnabled
+    ? (req.headers.get("x-ara-gemini-key") || "").trim()
+    : "";
+  const userByokKey = rawByokHeader.length >= 10 ? rawByokHeader : null;
+
+  return runWithUserGeminiKey(userByokKey, async () => {
+  const geminiOnly = isGeminiOnlyMode(settings);
   const geminiReady = isGeminiFreeEnabled(settings);
+  const health = geminiOnly
+    ? {
+        online: false,
+        host: "gemini-only",
+        models: [] as string[],
+        configuredModel: "gemini",
+        embedModel: "",
+      }
+    : await checkOllamaHealth();
+
+  if (geminiOnly && !geminiReady) {
+    return NextResponse.json(
+      {
+        error: "GEMINI_NOT_CONFIGURED",
+        message:
+          "Mode Gemini Only actif mais aucune clé API Gemini n'est configurée (ni serveur ni BYOK).",
+      },
+      { status: 503 }
+    );
+  }
+
   if (!health.online && !geminiReady) {
     return NextResponse.json(
       {
@@ -413,7 +446,10 @@ export async function POST(req: Request) {
 
     const preferGemini =
       geminiReady &&
-      (!health.online || settings.geminiFallbackMode === "GEMINI_PRIMARY");
+      (geminiOnly ||
+        !health.online ||
+        Boolean(userByokKey) ||
+        settings.geminiFallbackMode === "GEMINI_PRIMARY");
 
     const useNativeMultimodal = Boolean(
       attachedImageBase64 && visionModel && visionModel === model && health.online
@@ -528,12 +564,13 @@ ${contextBlock}`;
     if (preferGemini) {
       const gemResp = await buildGeminiNdjsonResponse();
       if (gemResp) return gemResp;
-      if (!health.online) {
+      if (geminiOnly || !health.online) {
         return NextResponse.json(
           {
             error: "AI_UNAVAILABLE",
-            message:
-              "Ollama est hors-ligne et le fallback Gemini est temporairement indisponible (quota ou erreur réseau).",
+            message: geminiOnly
+              ? "Mode Gemini Only actif, mais les modèles Gemini sont temporairement indisponibles (quota/clé)."
+              : "Ollama est hors-ligne et le fallback Gemini est temporairement indisponible (quota ou erreur réseau).",
           },
           { status: 503 }
         );
@@ -686,4 +723,5 @@ ${contextBlock}`;
       { status: 500 }
     );
   }
+  });
 }

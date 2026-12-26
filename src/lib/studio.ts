@@ -28,7 +28,9 @@ import {
 import {
   callGeminiFreeJson,
   callGeminiFreeText,
+  getGeminiFreeStatus,
   isGeminiFreeEnabled,
+  isGeminiOnlyMode,
 } from "@/lib/gemini-free";
 import {
   extractCourseImagesForDocuments,
@@ -69,6 +71,7 @@ import { resolveDocumentFilePath } from "@/lib/storage";
 import {
   getCachedSystemSettings,
   getSystemSettings,
+  hydrateAdminGeminiKeys,
   isContinuous24hModeCached,
   type SystemSettings,
 } from "@/lib/system-settings";
@@ -1170,6 +1173,10 @@ async function callOllamaJson<T>(
       }
     });
 
+  if (geminiMode === "GEMINI_ONLY") {
+    return geminiReady ? tryGemini() : null;
+  }
+
   if (geminiReady && geminiMode === "GEMINI_PRIMARY") {
     const gemRes = await tryGemini();
     if (gemRes !== null) return gemRes;
@@ -1203,7 +1210,7 @@ function splitSentences(text: string): string[] {
 }
 
 function stripOptionLetterPrefix(opt: string): string {
-  return opt.replace(/^[A-D]\s*[.)\]:-]\s+/i, "").trim();
+  return opt.replace(/^[A-E]\s*[.)\]:-]\s+/i, "").trim();
 }
 
 function avoidHintFromList(avoidList: string): string {
@@ -1377,6 +1384,10 @@ async function callOllamaText(
         return acc.trim() || null;
       }
     });
+
+  if (geminiMode === "GEMINI_ONLY") {
+    return geminiReady ? tryGemini() : null;
+  }
 
   if (geminiReady && geminiMode === "GEMINI_PRIMARY") {
     const gemText = await tryGemini();
@@ -4130,6 +4141,7 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
       : Number.POSITIVE_INFINITY;
 
   try {
+    await hydrateAdminGeminiKeys();
     const initialSettings = await getSystemSettings();
     const effectiveMode: "NIGHTLY_AUTO" | "ADMIN_MANUAL" | "CONTINUOUS_24H" =
       options?.mode ||
@@ -4160,8 +4172,17 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
         !isContinuous24hModeCached() &&
         !isWithinOffPeakWindow());
 
-    const health = await checkOllamaHealth();
+    const geminiOnly = isGeminiOnlyMode(initialSettings);
     const geminiReady = isGeminiFreeEnabled(initialSettings);
+    const health = geminiOnly ? { online: false } : await checkOllamaHealth();
+    if (geminiOnly && (!geminiReady || scope === "INDEXING_ONLY")) {
+      return {
+        skipped: true,
+        reason: geminiReady ? "gemini-only-no-embeddings" : "gemini-not-configured",
+        indexedCount: 0,
+        generatedCount: 0,
+      };
+    }
     if (!health.online && (!geminiReady || scope === "INDEXING_ONLY")) {
       return {
         skipped: true,
@@ -4366,8 +4387,12 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
                   }
                 }
 
-                // Skip pgvector embedding calls when Ollama is offline (Gemini Free handles Phase 2!)
-                if (!freshHealth.online) {
+                // Skip pgvector embedding calls when Ollama is offline or Gemini Only mode is active
+                if (geminiOnly || !freshHealth.online) {
+                  if (geminiOnly) {
+                    state.completedItemsInRun += 1;
+                    continue;
+                  }
                   const hNow = await checkOllamaHealth({ useCache: true });
                   if (!hNow.online) {
                     continue;
@@ -4452,14 +4477,16 @@ export async function runNightlyOffPeakStudyGeneration(options?: {
 
         const aiWorkers = Math.min(
           Math.max(1, aiTasks.length),
-          currentSettings.geminiFallbackMode === "PARALLEL_BOOST" &&
-            ollamaStatus.online &&
-            geminiActive
+          isGeminiOnlyMode(currentSettings)
+            ? Math.min(3, Math.max(1, getGeminiFreeStatus().keyCount + 1))
+            : currentSettings.geminiFallbackMode === "PARALLEL_BOOST" &&
+              ollamaStatus.online &&
+              geminiActive
             ? Math.min(3, getOllamaConcurrency() + 1)
             : ollamaStatus.online
             ? getOllamaConcurrency()
             : geminiActive
-            ? 2
+            ? Math.min(3, Math.max(2, getGeminiFreeStatus().keyCount))
             : 1
         );
 

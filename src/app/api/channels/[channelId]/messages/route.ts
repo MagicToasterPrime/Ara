@@ -45,13 +45,29 @@ export async function POST(
       attachmentJson?: string | null;
     };
 
-    const content = body.content?.trim() || "";
-    const attachmentJson = body.attachmentJson ?? null;
+    const content =
+      typeof body.content === "string" ? body.content.trim().slice(0, 4000) : "";
+    const attachmentJson =
+      typeof body.attachmentJson === "string" &&
+      body.attachmentJson.length <= 50_000
+        ? body.attachmentJson
+        : null;
 
     if (!content && !attachmentJson) {
       return NextResponse.json(
         { error: "Le message ne peut pas être vide." },
         { status: 400 }
+      );
+    }
+
+    const channel = await prisma.channel.findUnique({
+      where: { id: params.channelId },
+      select: { id: true },
+    });
+    if (!channel) {
+      return NextResponse.json(
+        { error: "Canal introuvable." },
+        { status: 404 }
       );
     }
 

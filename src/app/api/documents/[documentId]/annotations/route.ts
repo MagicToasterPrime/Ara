@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
 import {
   getUserPdfAnnotations,
   upsertUserPdfAnnotation,
@@ -45,20 +46,37 @@ export async function POST(
     };
 
     const pageNumber = Number(body.pageNumber);
-    if (!Number.isFinite(pageNumber) || pageNumber < 1) {
+    if (!Number.isFinite(pageNumber) || pageNumber < 1 || pageNumber > 5000) {
       return NextResponse.json(
         { error: "Numéro de page invalide." },
         { status: 400 }
       );
     }
 
+    const docExists = await prisma.document.findUnique({
+      where: { id: params.documentId },
+      select: { id: true },
+    });
+    if (!docExists) {
+      return NextResponse.json(
+        { error: "Document introuvable." },
+        { status: 404 }
+      );
+    }
+
+    const safeNoteText =
+      typeof body.noteText === "string" ? body.noteText.slice(0, 10_000) : "";
+    const safeHighlights = Array.isArray(body.highlights)
+      ? body.highlights.slice(0, 200)
+      : [];
+
     await upsertUserPdfAnnotation({
       userId: user.id,
       documentId: params.documentId,
       pageNumber: Math.floor(pageNumber),
       isBookmarked: Boolean(body.isBookmarked),
-      noteText: typeof body.noteText === "string" ? body.noteText : "",
-      highlights: Array.isArray(body.highlights) ? body.highlights : [],
+      noteText: safeNoteText,
+      highlights: safeHighlights,
     });
 
     const annotations = await getUserPdfAnnotations(user.id, params.documentId);

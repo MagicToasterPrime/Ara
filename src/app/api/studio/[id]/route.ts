@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { canManageUE, getCurrentUser } from "@/lib/auth";
+import { sanitizeSvg } from "@/lib/security";
 import {
   ensureStudioSchema,
   invalidateStudioArtifactCache,
@@ -55,14 +56,24 @@ export async function PATCH(
         { status: 400 }
       );
     }
-    nextContentJson = JSON.stringify(body.content);
+    const sanitizedContent =
+      body.content.kind === "SVG_DIAGRAM" && typeof body.content.svg === "string"
+        ? { ...body.content, svg: sanitizeSvg(body.content.svg) }
+        : body.content;
+    nextContentJson = JSON.stringify(sanitizedContent);
+    if (nextContentJson.length > 2 * 1024 * 1024) {
+      return NextResponse.json(
+        { error: "Contenu trop volumineux (max 2 Mo)." },
+        { status: 413 }
+      );
+    }
   }
 
   const artifact = await prisma.studyArtifact.update({
     where: { id: params.id },
     data: {
       ...(body.isPublic !== undefined ? { isPublic: Boolean(body.isPublic) } : {}),
-      ...(body.title?.trim() ? { title: body.title.trim() } : {}),
+      ...(body.title?.trim() ? { title: body.title.trim().slice(0, 200) } : {}),
       ...(nextContentJson !== undefined ? { contentJson: nextContentJson } : {}),
     },
     include: {

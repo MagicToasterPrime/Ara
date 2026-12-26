@@ -9,6 +9,7 @@ import {
   Clock,
   Cpu,
   Database,
+  KeyRound,
   Leaf,
   Lock,
   Search,
@@ -22,6 +23,8 @@ interface OnboardingModalProps {
   isOpen: boolean;
   userName?: string | null;
   classLevel?: string | null;
+  byokEnabled?: boolean;
+  onOpenByok?: () => void;
   onComplete: () => void;
   onClose: () => void;
 }
@@ -46,8 +49,8 @@ const STEPS: OnboardingStep[] = [
     code: "02",
     accent: "#1F7A8C",
     kicker: "CONFIDENTIALITÉ",
-    title: "100 % local",
-    subtitle: "Aucune donnée transmise vers l'extérieur. Tout reste sur ce serveur.",
+    title: "Local par défaut",
+    subtitle: "Données stockées sur ce serveur ; aucun envoi cloud sans activation admin explicite.",
   },
   {
     code: "03",
@@ -69,6 +72,8 @@ export function OnboardingModal({
   isOpen,
   userName,
   classLevel,
+  byokEnabled,
+  onOpenByok,
   onComplete,
   onClose,
 }: OnboardingModalProps) {
@@ -171,7 +176,7 @@ export function OnboardingModal({
                 <span>{s.code}</span>
                 <span className="hidden sm:inline truncate">
                   {idx === 0
-                    ? "NOTEBOOKLM"
+                    ? "COURS & IA"
                     : idx === 1
                     ? "CONFIDENTIALITÉ"
                     : idx === 2
@@ -252,12 +257,12 @@ export function OnboardingModal({
               >
                 <div className="mb-1 flex items-center gap-2 font-mono text-xs font-bold uppercase tracking-wider text-ink">
                   <Lock className="h-4 w-4 text-ink" />
-                  <span>ZÉRO FUITE VERS DES CLOUDS EXTERNES</span>
+                  <span>LOCAL PAR DÉFAUT &amp; CONTRÔLE ADMIN</span>
                 </div>
                 <p className="text-xs leading-relaxed text-ink">
-                  Aucun PDF de professeur, aucune fiche étudiante et aucune conversation
-                  n&apos;est transmise à des API tierces (OpenAI, Google Gemini, Anthropic, etc.).{" "}
-                  <strong>100% des données restent strictement sur ce serveur.</strong>
+                  Vos cours, fiches et conversations sont traités localement via Ollama par défaut.
+                  Les modes cloud (Azure privé sans entraînement ou fallback Gemini) restent
+                  désactivés sauf activation explicite par l&apos;administrateur.
                 </p>
               </div>
 
@@ -375,9 +380,40 @@ export function OnboardingModal({
                 </ol>
               </div>
 
+              {byokEnabled && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 border border-[#3D6B99]/40 bg-[#3D6B99]/10 p-3.5"
+                  style={{ borderLeft: "3px solid #3D6B99" }}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <p className="inline-flex items-center gap-1.5 font-mono text-[10px] font-bold uppercase tracking-wider text-[#3D6B99]">
+                      <KeyRound className="h-3.5 w-3.5" />
+                      <span>Mode BYOK activé — Clé Gemini gratuite</span>
+                    </p>
+                    <p className="text-xs text-ink">
+                      Ajoutez votre propre clé gratuite (sans carte bancaire) pour utiliser Spix et le Studio IA en priorité.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onOpenByok) {
+                        onOpenByok();
+                      } else {
+                        onComplete();
+                        window.dispatchEvent(new CustomEvent("ara-open-byok-modal"));
+                      }
+                    }}
+                    className="shrink-0 border border-[#3D6B99] bg-card px-3 py-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#3D6B99] hover:bg-[#3D6B99] hover:text-card"
+                  >
+                    Ouvrir le tutoriel (2 min)
+                  </button>
+                </div>
+              )}
+
               <p className="font-mono text-[10px] uppercase tracking-wider text-stone">
                 VOUS POURREZ ROUVRIR CE GUIDE À TOUT MOMENT VIA LE BOUTON{" "}
-                <span className="font-semibold text-ink">[ GUIDE ONIRIS ]</span> DANS LA BARRE
+                <span className="font-semibold text-ink">Guide</span> DANS LA BARRE
                 SUPÉRIEURE.
               </p>
             </div>

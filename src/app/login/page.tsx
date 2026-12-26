@@ -40,7 +40,7 @@ export default function LoginPage() {
           };
           if (statusData.status === "PENDING_APPROVAL") {
             setError(
-              `Compte (${statusData.classLevel || "ÉTUDIANT"}) en attente de validation par un administrateur (YEAR_ADMIN).`
+              `Compte (${statusData.classLevel || "ÉTUDIANT"}) en attente de validation par un administrateur.`
             );
             return;
           }

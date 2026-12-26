@@ -38,7 +38,7 @@ export async function POST(
       parentId?: string | null;
       order?: number;
     };
-    const rawTitle = body.title?.trim() || "";
+    const rawTitle = (body.title?.trim() || "").slice(0, 160);
     if (!rawTitle) {
       return NextResponse.json(
         { error: "Le titre du chapitre est requis." },

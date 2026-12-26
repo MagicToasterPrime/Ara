@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { prisma } from "@/lib/prisma";
 
 export type SiteAnnouncementType = "IMPORTANT" | "INFO" | "PREVENTION";
@@ -7,7 +8,8 @@ export type NightGenAzureMode = "STANDARD" | "BATCH";
 export type GeminiFallbackMode =
   | "FALLBACK_ONLY"
   | "PARALLEL_BOOST"
-  | "GEMINI_PRIMARY";
+  | "GEMINI_PRIMARY"
+  | "GEMINI_ONLY";
 
 export interface SystemSettings {
   continuousGeneration24h: boolean;
@@ -23,6 +25,7 @@ export interface SystemSettings {
   nightGenAzureMode: NightGenAzureMode;
   geminiFallbackEnabled: boolean;
   geminiFallbackMode: GeminiFallbackMode;
+  geminiByokEnabled: boolean;
   azureStandardInputPer1M: number;
   azureStandardCachedPer1M: number;
   azureStandardOutputPer1M: number;
@@ -45,6 +48,7 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   nightGenAzureMode: "STANDARD",
   geminiFallbackEnabled: true,
   geminiFallbackMode: "FALLBACK_ONLY",
+  geminiByokEnabled: false,
   azureStandardInputPer1M: 0.1,
   azureStandardCachedPer1M: 0.01,
   azureStandardOutputPer1M: 0.5,
@@ -67,6 +71,7 @@ const SETTING_KEYS = {
   nightGenAzureMode: "NIGHT_GEN_AZURE_MODE",
   geminiFallbackEnabled: "GEMINI_FALLBACK_ENABLED",
   geminiFallbackMode: "GEMINI_FALLBACK_MODE",
+  geminiByokEnabled: "GEMINI_BYOK_ENABLED",
   azureStandardInputPer1M: "AZURE_STD_IN_1M",
   azureStandardCachedPer1M: "AZURE_STD_CACHED_1M",
   azureStandardOutputPer1M: "AZURE_STD_OUT_1M",
@@ -86,10 +91,127 @@ function parseAnnouncementType(raw: string | undefined): SiteAnnouncementType {
   return DEFAULT_SYSTEM_SETTINGS.announcementType;
 }
 
+const ADMIN_GEMINI_KEYS_SETTING_KEY = "GEMINI_ADMIN_KEYS_ENC";
+
 const globalForSettings = globalThis as typeof globalThis & {
   __araSystemSettingsSchemaEnsured?: boolean;
   __araSystemSettingsCache?: SystemSettings;
+  __araAdminGeminiKeysCache?: string[];
+  __araAdminGeminiKeysHydrated?: boolean;
 };
+
+function deriveEncryptionKey(): Buffer {
+  const secret =
+    process.env.AUTH_SECRET ||
+    process.env.NEXTAUTH_SECRET ||
+    "ara-local-dev-fallback-secret-change-in-prod";
+  return crypto.createHash("sha256").update(secret, "utf8").digest();
+}
+
+function encryptKeyList(keys: string[]): string {
+  const key = deriveEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const payload = JSON.stringify(keys);
+  const encrypted = Buffer.concat([
+    cipher.update(payload, "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64")}:${tag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+
+function decryptKeyList(blob: string): string[] {
+  try {
+    const parts = blob.split(":");
+    if (parts.length !== 3) return [];
+    const iv = Buffer.from(parts[0], "base64");
+    const tag = Buffer.from(parts[1], "base64");
+    const ciphertext = Buffer.from(parts[2], "base64");
+    const decipher = crypto.createDecipheriv(
+      "aes-256-gcm",
+      deriveEncryptionKey(),
+      iv
+    );
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter((k) => k.length >= 10);
+  } catch {
+    return [];
+  }
+}
+
+export function getCachedAdminGeminiKeys(): string[] {
+  return globalForSettings.__araAdminGeminiKeysCache ?? [];
+}
+
+export async function hydrateAdminGeminiKeys(
+  forceRefresh = false
+): Promise<string[]> {
+  if (globalForSettings.__araAdminGeminiKeysHydrated && !forceRefresh) {
+    return getCachedAdminGeminiKeys();
+  }
+  await ensureSystemSettingsSchema();
+  try {
+    const rows = await prisma.$queryRaw<Array<{ value: string }>>`
+      SELECT "value" FROM "SystemSetting"
+      WHERE "key" = ${ADMIN_GEMINI_KEYS_SETTING_KEY}
+      LIMIT 1
+    `;
+    const enc = rows[0]?.value || "";
+    const keys = enc ? decryptKeyList(enc) : [];
+    globalForSettings.__araAdminGeminiKeysCache = keys;
+    globalForSettings.__araAdminGeminiKeysHydrated = true;
+    return keys;
+  } catch (err) {
+    console.warn("[SystemSettings] hydrateAdminGeminiKeys warning:", err);
+    return getCachedAdminGeminiKeys();
+  }
+}
+
+export async function saveAdminGeminiKeys(rawKeys: string[]): Promise<string[]> {
+  await ensureSystemSettingsSchema();
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of rawKeys) {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 10 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+  }
+  if (cleaned.length === 0) {
+    await clearAdminGeminiKeys();
+    return [];
+  }
+  const encrypted = encryptKeyList(cleaned);
+  await prisma.$executeRaw`
+    INSERT INTO "SystemSetting" ("key", "value", "updatedAt")
+    VALUES (${ADMIN_GEMINI_KEYS_SETTING_KEY}, ${encrypted}, NOW())
+    ON CONFLICT ("key") DO UPDATE SET
+      "value" = EXCLUDED."value",
+      "updatedAt" = NOW()
+  `;
+  globalForSettings.__araAdminGeminiKeysCache = cleaned;
+  globalForSettings.__araAdminGeminiKeysHydrated = true;
+  return cleaned;
+}
+
+export async function clearAdminGeminiKeys(): Promise<void> {
+  await ensureSystemSettingsSchema();
+  await prisma.$executeRaw`
+    DELETE FROM "SystemSetting" WHERE "key" = ${ADMIN_GEMINI_KEYS_SETTING_KEY}
+  `;
+  globalForSettings.__araAdminGeminiKeysCache = [];
+  globalForSettings.__araAdminGeminiKeysHydrated = true;
+}
 
 function parseBool(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined) return fallback;
@@ -161,6 +283,7 @@ export async function getSystemSettings(): Promise<SystemSettings> {
         ${SETTING_KEYS.nightGenAzureMode},
         ${SETTING_KEYS.geminiFallbackEnabled},
         ${SETTING_KEYS.geminiFallbackMode},
+        ${SETTING_KEYS.geminiByokEnabled},
         ${SETTING_KEYS.azureStandardInputPer1M},
         ${SETTING_KEYS.azureStandardCachedPer1M},
         ${SETTING_KEYS.azureStandardOutputPer1M},
@@ -177,7 +300,9 @@ export async function getSystemSettings(): Promise<SystemSettings> {
     const azureModeRaw = map.get(SETTING_KEYS.nightGenAzureMode);
     const geminiModeRaw = map.get(SETTING_KEYS.geminiFallbackMode);
     const parsedGeminiMode: GeminiFallbackMode =
-      geminiModeRaw === "PARALLEL_BOOST" || geminiModeRaw === "GEMINI_PRIMARY"
+      geminiModeRaw === "PARALLEL_BOOST" ||
+      geminiModeRaw === "GEMINI_PRIMARY" ||
+      geminiModeRaw === "GEMINI_ONLY"
         ? geminiModeRaw
         : "FALLBACK_ONLY";
     const settings: SystemSettings = {
@@ -220,6 +345,10 @@ export async function getSystemSettings(): Promise<SystemSettings> {
         DEFAULT_SYSTEM_SETTINGS.geminiFallbackEnabled
       ),
       geminiFallbackMode: parsedGeminiMode,
+      geminiByokEnabled: parseBool(
+        map.get(SETTING_KEYS.geminiByokEnabled),
+        DEFAULT_SYSTEM_SETTINGS.geminiByokEnabled
+      ),
       azureStandardInputPer1M: parsePositiveFloat(
         map.get(SETTING_KEYS.azureStandardInputPer1M),
         DEFAULT_SYSTEM_SETTINGS.azureStandardInputPer1M
@@ -329,9 +458,16 @@ export async function updateSystemSettings(
   if (
     patch.geminiFallbackMode === "FALLBACK_ONLY" ||
     patch.geminiFallbackMode === "PARALLEL_BOOST" ||
-    patch.geminiFallbackMode === "GEMINI_PRIMARY"
+    patch.geminiFallbackMode === "GEMINI_PRIMARY" ||
+    patch.geminiFallbackMode === "GEMINI_ONLY"
   ) {
     entries.push([SETTING_KEYS.geminiFallbackMode, patch.geminiFallbackMode]);
+  }
+  if (typeof patch.geminiByokEnabled === "boolean") {
+    entries.push([
+      SETTING_KEYS.geminiByokEnabled,
+      patch.geminiByokEnabled ? "true" : "false",
+    ]);
   }
   const rateFields: Array<
     [

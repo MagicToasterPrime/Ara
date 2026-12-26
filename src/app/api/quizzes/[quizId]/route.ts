@@ -92,6 +92,13 @@ export async function PATCH(
   };
 
   if (body.action === "RECORD_ATTEMPT") {
+    if (
+      !existing.isPublic &&
+      existing.authorId !== user.id &&
+      user.globalRole !== "YEAR_ADMIN"
+    ) {
+      return NextResponse.json({ error: "Accès refusé." }, { status: 403 });
+    }
     const updated = await prisma.communityQuiz.update({
       where: { id: existing.id },
       data: { attemptsCount: { increment: 1 } },
@@ -124,17 +131,34 @@ export async function PATCH(
     return NextResponse.json({ error: "Accès refusé." }, { status: 403 });
   }
 
+  let serializedQuestions: string | undefined;
+  if (Array.isArray(body.questions)) {
+    if (body.questions.length > 100) {
+      return NextResponse.json(
+        { error: "Nombre maximal de questions dépassé (100 max)." },
+        { status: 400 }
+      );
+    }
+    serializedQuestions = JSON.stringify(body.questions);
+    if (serializedQuestions.length > 1024 * 1024) {
+      return NextResponse.json(
+        { error: "Quiz trop volumineux (max 1 Mo)." },
+        { status: 413 }
+      );
+    }
+  }
+
   const updated = await prisma.communityQuiz.update({
     where: { id: existing.id },
     data: {
       ...(body.isPinned !== undefined ? { isPinned: Boolean(body.isPinned) } : {}),
       ...(body.isPublic !== undefined ? { isPublic: Boolean(body.isPublic) } : {}),
-      ...(body.title?.trim() ? { title: body.title.trim() } : {}),
+      ...(body.title?.trim() ? { title: body.title.trim().slice(0, 160) } : {}),
       ...(body.description !== undefined
-        ? { description: body.description.trim() }
+        ? { description: body.description.trim().slice(0, 1000) }
         : {}),
-      ...(Array.isArray(body.questions)
-        ? { questionsJson: JSON.stringify(body.questions) }
+      ...(serializedQuestions !== undefined
+        ? { questionsJson: serializedQuestions }
         : {}),
     },
   });

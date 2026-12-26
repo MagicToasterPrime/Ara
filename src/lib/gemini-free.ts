@@ -1,6 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import crypto from "node:crypto";
 import { logSystemError } from "@/lib/system-logger";
+import { getCachedAdminGeminiKeys } from "@/lib/system-settings";
 
-const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const AISTUDIO_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
+const VERTEX_EXPRESS_API_BASE =
+  "https://aiplatform.googleapis.com/v1/publishers/google";
 
 const DEFAULT_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite", // 15 RPM · 250K TPM · 500 RPD (workhorse principal)
@@ -17,10 +22,21 @@ const DEFAULT_DAILY_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_PACE_WAIT_MS = 2_500;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
+type GeminiEndpointMode = "aistudio" | "vertex";
+
+interface KeyEntry {
+  key: string;
+  slotId: string;
+  isByok: boolean;
+}
+
 export interface GeminiFreeStatus {
   configured: boolean;
   envEnabled: boolean;
   keyCount: number;
+  envKeyCount: number;
+  adminKeyCount: number;
+  maskedKeys: string[];
   models: string[];
   rpmLimitPerKey: number;
   requestsToday: number;
@@ -40,6 +56,7 @@ interface GeminiRuntimeState {
   rateLimitHits: number;
   perModelRequests: Map<string, number>;
   perKeyModelRequests: Map<string, number>;
+  keyEndpointMode: Map<string, GeminiEndpointMode>;
   lastModelUsed: string | null;
   lastError: string | null;
   cooldowns: Map<string, number>;
@@ -50,9 +67,149 @@ interface GeminiRuntimeState {
   discoveryInFlight: Promise<string[]> | null;
 }
 
+const byokKeyStorage = new AsyncLocalStorage<string | null>();
+
 const globalForGemini = globalThis as typeof globalThis & {
   __araGeminiFreeState?: GeminiRuntimeState;
 };
+
+export function runWithUserGeminiKey<T>(
+  userKey: string | null | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  const clean = typeof userKey === "string" ? userKey.trim() : "";
+  return byokKeyStorage.run(clean.length >= 10 ? clean : null, fn);
+}
+
+export function getActiveUserGeminiKey(): string | null {
+  return byokKeyStorage.getStore() ?? null;
+}
+
+export interface GeminiKeyTestResult {
+  ok: boolean;
+  model?: string;
+  endpoint?: GeminiEndpointMode;
+  error?: string;
+}
+
+export async function testGeminiApiKey(
+  rawKey: string
+): Promise<GeminiKeyTestResult> {
+  const clean = typeof rawKey === "string" ? rawKey.trim() : "";
+  if (clean.length < 10) {
+    return {
+      ok: false,
+      error: "Clé trop courte ou invalide (copiez la clé complète depuis Google AI Studio).",
+    };
+  }
+
+  const entry: KeyEntry = {
+    key: clean,
+    slotId: `test:${hashKeyShort(clean)}`,
+    isByok: true,
+  };
+  const models = getConfiguredModelList().slice(0, 4);
+  const endpoints = getEndpointCandidates(entry);
+
+  let sawAuthError = false;
+  let sawQuotaError = false;
+  let sawNetworkError = false;
+  let lastStatus: number | null = null;
+
+  for (const model of models) {
+    for (const endpointMode of endpoints) {
+      const url = buildGenerateUrl(endpointMode, model, false);
+      const { signal, cleanup } = linkAbortSignals(undefined, 15_000);
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": clean,
+          },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: "Réponds uniquement OK" }] }],
+            generationConfig: { maxOutputTokens: 8, temperature: 0 },
+          }),
+          signal,
+          cache: "no-store",
+        });
+
+        if (res.ok) {
+          await res.body?.cancel().catch(() => null);
+          return { ok: true, model, endpoint: endpointMode };
+        }
+
+        lastStatus = res.status;
+        const errText = await res.text().catch(() => "");
+        if (isEndpointMismatchStatus(res.status, errText)) {
+          sawAuthError = true;
+          continue;
+        }
+        if (res.status === 429 || isOverloadError(res.status, errText)) {
+          sawQuotaError = true;
+          continue;
+        }
+        if (res.status === 404) {
+          continue;
+        }
+      } catch {
+        sawNetworkError = true;
+      } finally {
+        cleanup();
+      }
+    }
+  }
+
+  if (sawQuotaError && !sawAuthError) {
+    return {
+      ok: false,
+      error:
+        "Clé reconnue, mais quota gratuit temporairement saturé (HTTP 429). Réessayez dans une minute.",
+    };
+  }
+  if (sawAuthError) {
+    return {
+      ok: false,
+      error:
+        "Clé refusée par Google (invalide, révoquée ou mal copiée). Vérifiez-la dans Google AI Studio.",
+    };
+  }
+  if (sawNetworkError) {
+    return {
+      ok: false,
+      error:
+        "Impossible de joindre Google Gemini (délai dépassé ou erreur réseau). Réessayez dans un instant.",
+    };
+  }
+  return {
+    ok: false,
+    error: lastStatus
+      ? `Échec du test Gemini (HTTP ${lastStatus}). Vérifiez votre clé dans Google AI Studio.`
+      : "Aucun modèle Gemini compatible n'a répondu pour cette clé.",
+  };
+}
+
+export function maskGeminiApiKey(key: string): string {
+  const clean = key.trim();
+  if (clean.length <= 10) return "****";
+  return `${clean.slice(0, 7)}…${clean.slice(-5)}`;
+}
+
+export function isGeminiOnlyMode(settings?: {
+  geminiFallbackEnabled?: boolean;
+  geminiFallbackMode?: string;
+}): boolean {
+  return Boolean(
+    settings &&
+      settings.geminiFallbackEnabled !== false &&
+      settings.geminiFallbackMode === "GEMINI_ONLY"
+  );
+}
+
+function hashKeyShort(key: string): string {
+  return crypto.createHash("sha256").update(key, "utf8").digest("hex").slice(0, 10);
+}
 
 function todayKey(): string {
   try {
@@ -77,6 +234,7 @@ function getState(): GeminiRuntimeState {
       rateLimitHits: 0,
       perModelRequests: new Map(),
       perKeyModelRequests: new Map(),
+      keyEndpointMode: new Map(),
       lastModelUsed: null,
       lastError: null,
       cooldowns: new Map(),
@@ -100,12 +258,58 @@ function getState(): GeminiRuntimeState {
   return st;
 }
 
-function getGeminiApiKeys(): string[] {
+function getEnvGeminiApiKeys(): string[] {
   const raw = process.env.GEMINI_API_KEY || "";
   return raw
-    .split(",")
+    .split(/[\s,;]+/)
     .map((k) => k.trim())
     .filter((k) => k.length >= 10);
+}
+
+function getServerGeminiApiKeys(): string[] {
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  for (const k of getEnvGeminiApiKeys()) {
+    if (!seen.has(k)) {
+      seen.add(k);
+      combined.push(k);
+    }
+  }
+  for (const k of getCachedAdminGeminiKeys()) {
+    if (!seen.has(k)) {
+      seen.add(k);
+      combined.push(k);
+    }
+  }
+  return combined;
+}
+
+function getEffectiveGeminiKeys(): KeyEntry[] {
+  const entries: KeyEntry[] = [];
+  const seen = new Set<string>();
+
+  const userKey = getActiveUserGeminiKey();
+  if (userKey) {
+    seen.add(userKey);
+    entries.push({
+      key: userKey,
+      slotId: `byok:${hashKeyShort(userKey)}`,
+      isByok: true,
+    });
+  }
+
+  for (const k of getServerGeminiApiKeys()) {
+    if (!seen.has(k)) {
+      seen.add(k);
+      entries.push({
+        key: k,
+        slotId: `srv:${hashKeyShort(k)}`,
+        isByok: false,
+      });
+    }
+  }
+
+  return entries;
 }
 
 function isGeminiEnvEnabled(): boolean {
@@ -169,7 +373,6 @@ function parseVersionScore(modelName: string): number {
 
 function rankDiscoveredModel(modelName: string): number {
   const lower = modelName.toLowerCase();
-  // Exclude non-general text/vision models
   if (
     /(embedding|imagen|veo|tts|audio|live|transcribe|whisper|aqa|robotics|computer-use|learnlm)/i.test(
       lower
@@ -186,7 +389,6 @@ function rankDiscoveredModel(modelName: string): number {
   else if (lower.includes("gemini")) familyBonus = 1000;
   else return -1;
 
-  // Prefer stable over experimental/preview when version ties
   const stabilityBonus = /(exp|preview|thinking)/i.test(lower) ? 0 : 250;
   return familyBonus + versionScore * 10 + stabilityBonus;
 }
@@ -204,14 +406,12 @@ async function discoverFlashModels(apiKey: string): Promise<string[]> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
-      const res = await fetch(
-        `${GEMINI_API_BASE}/models?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "GET",
-          signal: controller.signal,
-          cache: "no-store",
-        }
-      );
+      const res = await fetch(`${AISTUDIO_API_BASE}/models`, {
+        method: "GET",
+        headers: { "x-goog-api-key": apiKey },
+        signal: controller.signal,
+        cache: "no-store",
+      });
       if (!res.ok) return [];
       const data = (await res.json()) as {
         models?: Array<{
@@ -245,14 +445,41 @@ async function discoverFlashModels(apiKey: string): Promise<string[]> {
   return st.discoveryInFlight;
 }
 
+function getEndpointCandidates(entry: KeyEntry): GeminiEndpointMode[] {
+  const st = getState();
+  const cached = st.keyEndpointMode.get(entry.slotId);
+  if (cached) {
+    return entry.key.startsWith("AQ.")
+      ? [cached, cached === "aistudio" ? "vertex" : "aistudio"]
+      : [cached];
+  }
+  if (entry.key.startsWith("AQ.")) {
+    return ["aistudio", "vertex"];
+  }
+  return ["aistudio"];
+}
+
+function buildGenerateUrl(
+  endpointMode: GeminiEndpointMode,
+  model: string,
+  stream: boolean
+): string {
+  const base =
+    endpointMode === "vertex" ? VERTEX_EXPRESS_API_BASE : AISTUDIO_API_BASE;
+  const suffix = stream ? ":streamGenerateContent?alt=sse" : ":generateContent";
+  return `${base}/models/${encodeURIComponent(model)}${suffix}`;
+}
+
 export function isGeminiFreeConfigured(): boolean {
-  return getGeminiApiKeys().length > 0;
+  return getEffectiveGeminiKeys().length > 0;
 }
 
 export function isGeminiFreeEnabled(settings?: {
   geminiFallbackEnabled?: boolean;
 }): boolean {
-  if (!isGeminiFreeConfigured()) return false;
+  const hasByok = Boolean(getActiveUserGeminiKey());
+  if (hasByok) return true;
+  if (getServerGeminiApiKeys().length === 0) return false;
   if (!isGeminiEnvEnabled()) return false;
   if (settings && settings.geminiFallbackEnabled === false) return false;
   return true;
@@ -273,15 +500,20 @@ function countActiveCooldowns(now = Date.now()): number {
 
 export function getGeminiFreeStatus(): GeminiFreeStatus {
   const st = getState();
-  const keys = getGeminiApiKeys();
+  const envKeys = getEnvGeminiApiKeys();
+  const adminKeys = getCachedAdminGeminiKeys();
+  const serverKeys = getServerGeminiApiKeys();
   const perModelRequests: Record<string, number> = {};
   st.perModelRequests.forEach((count, model) => {
     perModelRequests[model] = count;
   });
   return {
-    configured: keys.length > 0,
+    configured: serverKeys.length > 0,
     envEnabled: isGeminiEnvEnabled(),
-    keyCount: keys.length,
+    keyCount: serverKeys.length,
+    envKeyCount: envKeys.length,
+    adminKeyCount: adminKeys.length,
+    maskedKeys: serverKeys.map(maskGeminiApiKey),
     models: getConfiguredModelList().slice(0, 6),
     rpmLimitPerKey: getGeminiRpmLimit(),
     requestsToday: st.requestsToday,
@@ -295,13 +527,13 @@ export function getGeminiFreeStatus(): GeminiFreeStatus {
   };
 }
 
-function cooldownKey(keyIdx: number, model: string): string {
-  return `${keyIdx}:${model}`;
+function cooldownKey(slotId: string, model: string): string {
+  return `${slotId}:${model}`;
 }
 
-function isOnCooldown(keyIdx: number, model: string, now = Date.now()): boolean {
+function isOnCooldown(slotId: string, model: string, now = Date.now()): boolean {
   const st = getState();
-  const ck = cooldownKey(keyIdx, model);
+  const ck = cooldownKey(slotId, model);
   const until = st.cooldowns.get(ck);
   if (!until) return false;
   if (until <= now) {
@@ -312,12 +544,12 @@ function isOnCooldown(keyIdx: number, model: string, now = Date.now()): boolean 
 }
 
 function markCooldown(
-  keyIdx: number,
+  slotId: string,
   model: string,
   durationMs: number
 ): void {
   const st = getState();
-  st.cooldowns.set(cooldownKey(keyIdx, model), Date.now() + durationMs);
+  st.cooldowns.set(cooldownKey(slotId, model), Date.now() + durationMs);
 }
 
 function parseRetryAfterMs(
@@ -330,31 +562,39 @@ function parseRetryAfterMs(
   if (retryAfterHeader) {
     const secs = Number.parseFloat(retryAfterHeader);
     if (Number.isFinite(secs) && secs > 0) {
-      return Math.min(DEFAULT_DAILY_COOLDOWN_MS, Math.max(5_000, Math.round(secs * 1000)));
+      return Math.min(
+        DEFAULT_DAILY_COOLDOWN_MS,
+        Math.max(5_000, Math.round(secs * 1000))
+      );
     }
   }
   const delayMatch = bodyText.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
   if (delayMatch) {
     const secs = Number.parseFloat(delayMatch[1]);
     if (Number.isFinite(secs) && secs > 0) {
-      return Math.min(DEFAULT_DAILY_COOLDOWN_MS, Math.max(5_000, Math.round(secs * 1000)));
+      return Math.min(
+        DEFAULT_DAILY_COOLDOWN_MS,
+        Math.max(5_000, Math.round(secs * 1000))
+      );
     }
   }
   return DEFAULT_RPM_COOLDOWN_MS;
 }
 
-function recordModelSuccess(keyIdx: number, model: string): void {
+function recordModelSuccess(
+  entry: KeyEntry,
+  model: string,
+  endpointMode: GeminiEndpointMode
+): void {
   const st = getState();
+  st.keyEndpointMode.set(entry.slotId, endpointMode);
   st.requestsToday += 1;
   st.fallbackHits += 1;
   st.lastModelUsed = model;
   st.lastError = null;
   st.perModelRequests.set(model, (st.perModelRequests.get(model) ?? 0) + 1);
-  const slotKey = cooldownKey(keyIdx, model);
-  st.perKeyModelRequests.set(
-    slotKey,
-    (st.perKeyModelRequests.get(slotKey) ?? 0) + 1
-  );
+  const ck = cooldownKey(entry.slotId, model);
+  st.perKeyModelRequests.set(ck, (st.perKeyModelRequests.get(ck) ?? 0) + 1);
 }
 
 function isOverloadError(status: number, bodyText: string): boolean {
@@ -366,33 +606,45 @@ function isOverloadError(status: number, bodyText: string): boolean {
   );
 }
 
+function isEndpointMismatchStatus(status: number, bodyText: string): boolean {
+  if (status === 401 || status === 403) return true;
+  if (
+    status === 400 &&
+    /(API_KEY_INVALID|API key not valid|invalid api key|PERMISSION_DENIED)/i.test(
+      bodyText
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 async function paceModelSlot(
-  keyIdx: number,
+  entry: KeyEntry,
   model: string,
-  hasOtherModel: boolean,
+  hasOtherOption: boolean,
   signal?: AbortSignal
 ): Promise<boolean> {
   const st = getState();
-  const slotKey = cooldownKey(keyIdx, model);
+  const ck = cooldownKey(entry.slotId, model);
   const profile = getModelQuotaProfile(model);
-  const usedToday = st.perKeyModelRequests.get(slotKey) ?? 0;
+  const usedToday = st.perKeyModelRequests.get(ck) ?? 0;
   if (usedToday >= profile.rpd) {
-    markCooldown(keyIdx, model, DEFAULT_DAILY_COOLDOWN_MS);
+    markCooldown(entry.slotId, model, DEFAULT_DAILY_COOLDOWN_MS);
     return false;
   }
 
   const minIntervalMs = Math.max(500, Math.ceil(60_000 / profile.rpm));
   const now = Date.now();
-  const scheduledAt = Math.max(now, st.nextSlotAt.get(slotKey) ?? now);
+  const scheduledAt = Math.max(now, st.nextSlotAt.get(ck) ?? now);
   const waitMs = scheduledAt - now;
-  // Switch immediately to the next fallback model rather than stalling when another model exists
-  if (waitMs > MAX_PACE_WAIT_MS && hasOtherModel) {
+  if (waitMs > MAX_PACE_WAIT_MS && hasOtherOption) {
     return false;
   }
   if (waitMs > 6_000) {
     return false;
   }
-  st.nextSlotAt.set(slotKey, scheduledAt + minIntervalMs);
+  st.nextSlotAt.set(ck, scheduledAt + minIntervalMs);
   if (waitMs <= 0) return true;
 
   await new Promise<void>((resolve) => {
@@ -486,13 +738,18 @@ interface InternalGeminiCallParams {
 async function runGeminiGenerateWithRotation(
   params: InternalGeminiCallParams
 ): Promise<{ text: string; model: string } | null> {
-  if (!isGeminiEnvEnabled() || params.shouldStop?.()) return null;
-  const keys = getGeminiApiKeys();
-  if (keys.length === 0) return null;
+  if (params.shouldStop?.()) return null;
+  const entries = getEffectiveGeminiKeys();
+  if (entries.length === 0) return null;
+  const hasByokOnly = !isGeminiEnvEnabled() && entries.some((e) => e.isByok);
+  const usableEntries = hasByokOnly
+    ? entries.filter((e) => e.isByok)
+    : entries;
+  if (usableEntries.length === 0) return null;
 
   const st = getState();
   const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const startKeyIdx = st.roundRobinCursor % keys.length;
+  const startKeyIdx = st.roundRobinCursor % usableEntries.length;
   st.roundRobinCursor = (st.roundRobinCursor + 1) % 1_000_000;
 
   let triedDiscovery = false;
@@ -501,16 +758,20 @@ async function runGeminiGenerateWithRotation(
   for (let mIdx = 0; mIdx < models.length; mIdx += 1) {
     const model = models[mIdx];
     const hasOtherModel = mIdx < models.length - 1;
-    for (let kOffset = 0; kOffset < keys.length; kOffset += 1) {
+
+    for (let kOffset = 0; kOffset < usableEntries.length; kOffset += 1) {
       if (params.shouldStop?.() || params.externalSignal?.aborted) return null;
-      const keyIdx = (startKeyIdx + kOffset) % keys.length;
-      const apiKey = keys[keyIdx];
-      if (isOnCooldown(keyIdx, model)) continue;
+      // Keep BYOK key strictly first when present
+      const entry =
+        usableEntries[0].isByok && kOffset === 0
+          ? usableEntries[0]
+          : usableEntries[(startKeyIdx + kOffset) % usableEntries.length];
+      if (isOnCooldown(entry.slotId, model)) continue;
 
       const paced = await paceModelSlot(
-        keyIdx,
+        entry,
         model,
-        hasOtherModel || kOffset < keys.length - 1,
+        hasOtherModel || kOffset < usableEntries.length - 1,
         params.externalSignal
       );
       if (!paced || params.shouldStop?.()) continue;
@@ -529,101 +790,128 @@ async function runGeminiGenerateWithRotation(
         },
       });
 
-      const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const endpoints = getEndpointCandidates(entry);
+      let moveToNextKey = false;
 
-      for (const withJsonMime of params.jsonMode ? [true, false] : [false]) {
-        const { signal, cleanup } = linkAbortSignals(
-          params.externalSignal,
-          timeoutMs
-        );
-        try {
-          const res = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(buildBody(withJsonMime)),
-            signal,
-            cache: "no-store",
-          });
+      for (let eIdx = 0; eIdx < endpoints.length; eIdx += 1) {
+        const endpointMode = endpoints[eIdx];
+        const hasFallbackEndpoint = eIdx < endpoints.length - 1;
+        const url = buildGenerateUrl(endpointMode, model, false);
 
-          if (res.ok) {
-            const data = (await res.json()) as GeminiGenerateResponse;
-            const text = extractCandidateText(data);
-            if (text) {
-              recordModelSuccess(keyIdx, model);
-              return { text, model };
-            }
-            st.lastError = `Réponse vide (${model})`;
-            break;
-          }
+        for (const withJsonMime of params.jsonMode ? [true, false] : [false]) {
+          const { signal, cleanup } = linkAbortSignals(
+            params.externalSignal,
+            timeoutMs
+          );
+          try {
+            const res = await fetch(url, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "x-goog-api-key": entry.key,
+              },
+              body: JSON.stringify(buildBody(withJsonMime)),
+              signal,
+              cache: "no-store",
+            });
 
-          const errText = await res.text().catch(() => "");
-
-          // HTTP 400 when requesting responseMimeType: retry without it once
-          if (res.status === 400 && withJsonMime) {
-            continue;
-          }
-
-          if (res.status === 404) {
-            markCooldown(keyIdx, model, DEFAULT_DAILY_COOLDOWN_MS);
-            if (!triedDiscovery) {
-              triedDiscovery = true;
-              const discovered = await discoverFlashModels(apiKey);
-              for (const dm of discovered) {
-                if (!models.includes(dm)) models = [...models, dm];
+            if (res.ok) {
+              const data = (await res.json()) as GeminiGenerateResponse;
+              const text = extractCandidateText(data);
+              if (text) {
+                recordModelSuccess(entry, model, endpointMode);
+                return { text, model };
               }
+              st.lastError = `Réponse vide (${model})`;
+              moveToNextKey = true;
+              break;
             }
-            st.lastError = `Modèle introuvable: ${model} (404)`;
-            break;
-          }
 
-          if (res.status === 429 || isOverloadError(res.status, errText)) {
-            if (res.status === 429) st.rateLimitHits += 1;
-            const cdMs =
-              res.status === 429
-                ? parseRetryAfterMs(res.headers.get("retry-after"), errText)
-                : DEFAULT_OVERLOAD_COOLDOWN_MS;
-            markCooldown(keyIdx, model, cdMs);
-            st.lastError = `HTTP ${res.status} (${model}) — cooldown ${Math.round(cdMs / 1000)}s`;
+            const errText = await res.text().catch(() => "");
+
+            // HTTP 400 when requesting responseMimeType: retry without it once
+            if (
+              res.status === 400 &&
+              withJsonMime &&
+              !isEndpointMismatchStatus(res.status, errText)
+            ) {
+              continue;
+            }
+
+            if (isEndpointMismatchStatus(res.status, errText)) {
+              if (hasFallbackEndpoint) {
+                // Switch seamlessly between AI Studio and Vertex Express for AQ. keys
+                break;
+              }
+              markCooldown(entry.slotId, model, DEFAULT_DAILY_COOLDOWN_MS);
+              st.lastError = `Clé refusée (${res.status}) sur ${model}`;
+              void logSystemError({
+                source: "GEMINI",
+                message: `Erreur auth Gemini (${res.status}) sur ${model}`,
+                detail: errText.slice(0, 500),
+              });
+              moveToNextKey = true;
+              break;
+            }
+
+            if (res.status === 404) {
+              if (hasFallbackEndpoint) break;
+              markCooldown(entry.slotId, model, DEFAULT_DAILY_COOLDOWN_MS);
+              if (!triedDiscovery && endpointMode === "aistudio") {
+                triedDiscovery = true;
+                const discovered = await discoverFlashModels(entry.key);
+                for (const dm of discovered) {
+                  if (!models.includes(dm)) models = [...models, dm];
+                }
+              }
+              st.lastError = `Modèle introuvable: ${model} (404)`;
+              moveToNextKey = true;
+              break;
+            }
+
+            if (res.status === 429 || isOverloadError(res.status, errText)) {
+              if (res.status === 429) st.rateLimitHits += 1;
+              const cdMs =
+                res.status === 429
+                  ? parseRetryAfterMs(res.headers.get("retry-after"), errText)
+                  : DEFAULT_OVERLOAD_COOLDOWN_MS;
+              markCooldown(entry.slotId, model, cdMs);
+              st.lastError = `HTTP ${res.status} (${model}) — cooldown ${Math.round(cdMs / 1000)}s`;
+              void logSystemError({
+                source: "GEMINI",
+                message: `Gemini ${res.status} sur ${model}`,
+                detail: errText.slice(0, 500),
+              });
+              moveToNextKey = true;
+              break;
+            }
+
+            st.lastError = `HTTP ${res.status} (${model})`;
             void logSystemError({
               source: "GEMINI",
-              message: `Gemini ${res.status} sur ${model}`,
+              message: `Erreur HTTP ${res.status} sur ${model}`,
               detail: errText.slice(0, 500),
             });
+            moveToNextKey = true;
             break;
-          }
-
-          if (res.status === 401 || res.status === 403) {
-            markCooldown(keyIdx, model, DEFAULT_DAILY_COOLDOWN_MS);
-            st.lastError = `Clé refusée (${res.status}) sur ${model}`;
+          } catch (err) {
+            if (params.externalSignal?.aborted) return null;
+            markCooldown(entry.slotId, model, DEFAULT_TIMEOUT_COOLDOWN_MS);
+            st.lastError =
+              err instanceof Error ? err.message.slice(0, 200) : String(err);
             void logSystemError({
               source: "GEMINI",
-              message: `Erreur auth Gemini (${res.status}) sur ${model}`,
-              detail: errText.slice(0, 500),
+              message: `Erreur réseau Gemini sur ${model}`,
+              detail: st.lastError,
             });
+            moveToNextKey = true;
             break;
+          } finally {
+            cleanup();
           }
-
-          st.lastError = `HTTP ${res.status} (${model})`;
-          void logSystemError({
-            source: "GEMINI",
-            message: `Erreur HTTP ${res.status} sur ${model}`,
-            detail: errText.slice(0, 500),
-          });
-          break;
-        } catch (err) {
-          if (params.externalSignal?.aborted) return null;
-          markCooldown(keyIdx, model, DEFAULT_TIMEOUT_COOLDOWN_MS);
-          st.lastError =
-            err instanceof Error ? err.message.slice(0, 200) : String(err);
-          void logSystemError({
-            source: "GEMINI",
-            message: `Erreur réseau Gemini sur ${model}`,
-            detail: st.lastError,
-          });
-          break;
-        } finally {
-          cleanup();
         }
+
+        if (moveToNextKey) break;
       }
     }
   }
@@ -745,12 +1033,17 @@ export async function streamGeminiFreeChat(params: {
   imageBase64?: string;
   signal?: AbortSignal;
 }): Promise<{ stream: ReadableStream<string>; model: string } | null> {
-  if (!isGeminiEnvEnabled() || params.signal?.aborted) return null;
-  const keys = getGeminiApiKeys();
-  if (keys.length === 0) return null;
+  if (params.signal?.aborted) return null;
+  const entries = getEffectiveGeminiKeys();
+  if (entries.length === 0) return null;
+  const hasByokOnly = !isGeminiEnvEnabled() && entries.some((e) => e.isByok);
+  const usableEntries = hasByokOnly
+    ? entries.filter((e) => e.isByok)
+    : entries;
+  if (usableEntries.length === 0) return null;
 
   const st = getState();
-  const startKeyIdx = st.roundRobinCursor % keys.length;
+  const startKeyIdx = st.roundRobinCursor % usableEntries.length;
   st.roundRobinCursor = (st.roundRobinCursor + 1) % 1_000_000;
 
   let triedDiscovery = false;
@@ -790,130 +1083,156 @@ export async function streamGeminiFreeChat(params: {
   for (let mIdx = 0; mIdx < models.length; mIdx += 1) {
     const model = models[mIdx];
     const hasOtherModel = mIdx < models.length - 1;
-    for (let kOffset = 0; kOffset < keys.length; kOffset += 1) {
+
+    for (let kOffset = 0; kOffset < usableEntries.length; kOffset += 1) {
       if (params.signal?.aborted) return null;
-      const keyIdx = (startKeyIdx + kOffset) % keys.length;
-      const apiKey = keys[keyIdx];
-      if (isOnCooldown(keyIdx, model)) continue;
+      const entry =
+        usableEntries[0].isByok && kOffset === 0
+          ? usableEntries[0]
+          : usableEntries[(startKeyIdx + kOffset) % usableEntries.length];
+      if (isOnCooldown(entry.slotId, model)) continue;
 
       const paced = await paceModelSlot(
-        keyIdx,
+        entry,
         model,
-        hasOtherModel || kOffset < keys.length - 1,
+        hasOtherModel || kOffset < usableEntries.length - 1,
         params.signal
       );
       if (!paced || params.signal?.aborted) continue;
 
-      const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-      const { signal, cleanup } = linkAbortSignals(params.signal, DEFAULT_TIMEOUT_MS);
+      const endpoints = getEndpointCandidates(entry);
 
-      try {
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: payload,
-          signal,
-          cache: "no-store",
-        });
+      for (let eIdx = 0; eIdx < endpoints.length; eIdx += 1) {
+        const endpointMode = endpoints[eIdx];
+        const hasFallbackEndpoint = eIdx < endpoints.length - 1;
+        const url = buildGenerateUrl(endpointMode, model, true);
+        const { signal, cleanup } = linkAbortSignals(
+          params.signal,
+          DEFAULT_TIMEOUT_MS
+        );
 
-        if (!res.ok || !res.body) {
-          const errText = await res.text().catch(() => "");
-          cleanup();
-
-          if (res.status === 404) {
-            markCooldown(keyIdx, model, DEFAULT_DAILY_COOLDOWN_MS);
-            if (!triedDiscovery) {
-              triedDiscovery = true;
-              const discovered = await discoverFlashModels(apiKey);
-              for (const dm of discovered) {
-                if (!models.includes(dm)) models = [...models, dm];
-              }
-            }
-            st.lastError = `Modèle stream introuvable: ${model} (404)`;
-            continue;
-          }
-
-          if (res.status === 429 || isOverloadError(res.status, errText)) {
-            if (res.status === 429) st.rateLimitHits += 1;
-            const cdMs =
-              res.status === 429
-                ? parseRetryAfterMs(res.headers.get("retry-after"), errText)
-                : DEFAULT_OVERLOAD_COOLDOWN_MS;
-            markCooldown(keyIdx, model, cdMs);
-            st.lastError = `HTTP ${res.status} (${model}) — cooldown ${Math.round(cdMs / 1000)}s`;
-            void logSystemError({
-              source: "GEMINI",
-              message: `Gemini stream ${res.status} sur ${model}`,
-              detail: errText.slice(0, 500),
-            });
-            continue;
-          }
-
-          st.lastError = `HTTP stream ${res.status} (${model})`;
-          void logSystemError({
-            source: "GEMINI",
-            message: `Erreur stream Gemini (${res.status}) sur ${model}`,
-            detail: errText.slice(0, 500),
+        try {
+          const res = await fetch(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-goog-api-key": entry.key,
+            },
+            body: payload,
+            signal,
+            cache: "no-store",
           });
-          continue;
-        }
 
-        recordModelSuccess(keyIdx, model);
+          if (!res.ok || !res.body) {
+            const errText = await res.text().catch(() => "");
+            cleanup();
 
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
+            if (isEndpointMismatchStatus(res.status, errText)) {
+              if (hasFallbackEndpoint) continue;
+              markCooldown(entry.slotId, model, DEFAULT_DAILY_COOLDOWN_MS);
+              st.lastError = `Clé refusée (${res.status}) sur ${model}`;
+              break;
+            }
 
-        const textStream = new ReadableStream<string>({
-          async start(controller) {
-            let buffer = "";
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split(/\r?\n/);
-                buffer = lines.pop() ?? "";
-                for (const line of lines) {
-                  const trimmed = line.trim();
-                  if (!trimmed.startsWith("data:")) continue;
-                  const jsonStr = trimmed.slice(5).trim();
-                  if (!jsonStr || jsonStr === "[DONE]") continue;
-                  try {
-                    const parsed = JSON.parse(jsonStr) as GeminiGenerateResponse;
-                    const text = extractCandidateText(parsed);
-                    if (text) {
-                      controller.enqueue(text);
-                    }
-                  } catch {
-                    // Skip incomplete SSE JSON chunk
-                  }
+            if (res.status === 404) {
+              if (hasFallbackEndpoint) continue;
+              markCooldown(entry.slotId, model, DEFAULT_DAILY_COOLDOWN_MS);
+              if (!triedDiscovery && endpointMode === "aistudio") {
+                triedDiscovery = true;
+                const discovered = await discoverFlashModels(entry.key);
+                for (const dm of discovered) {
+                  if (!models.includes(dm)) models = [...models, dm];
                 }
               }
-              controller.close();
-            } catch (err) {
-              controller.error(err);
-            } finally {
-              cleanup();
+              st.lastError = `Modèle stream introuvable: ${model} (404)`;
+              break;
             }
-          },
-          cancel() {
-            cleanup();
-            void reader.cancel().catch(() => null);
-          },
-        });
 
-        return { stream: textStream, model };
-      } catch (err) {
-        cleanup();
-        if (params.signal?.aborted) return null;
-        markCooldown(keyIdx, model, DEFAULT_TIMEOUT_COOLDOWN_MS);
-        st.lastError =
-          err instanceof Error ? err.message.slice(0, 200) : String(err);
-        void logSystemError({
-          source: "GEMINI",
-          message: `Erreur réseau stream Gemini sur ${model}`,
-          detail: st.lastError,
-        });
+            if (res.status === 429 || isOverloadError(res.status, errText)) {
+              if (res.status === 429) st.rateLimitHits += 1;
+              const cdMs =
+                res.status === 429
+                  ? parseRetryAfterMs(res.headers.get("retry-after"), errText)
+                  : DEFAULT_OVERLOAD_COOLDOWN_MS;
+              markCooldown(entry.slotId, model, cdMs);
+              st.lastError = `HTTP ${res.status} (${model}) — cooldown ${Math.round(cdMs / 1000)}s`;
+              void logSystemError({
+                source: "GEMINI",
+                message: `Gemini stream ${res.status} sur ${model}`,
+                detail: errText.slice(0, 500),
+              });
+              break;
+            }
+
+            st.lastError = `HTTP stream ${res.status} (${model})`;
+            void logSystemError({
+              source: "GEMINI",
+              message: `Erreur stream Gemini (${res.status}) sur ${model}`,
+              detail: errText.slice(0, 500),
+            });
+            break;
+          }
+
+          recordModelSuccess(entry, model, endpointMode);
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+
+          const textStream = new ReadableStream<string>({
+            async start(controller) {
+              let buffer = "";
+              try {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  buffer += decoder.decode(value, { stream: true });
+                  const lines = buffer.split(/\r?\n/);
+                  buffer = lines.pop() ?? "";
+                  for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (!trimmed.startsWith("data:")) continue;
+                    const jsonStr = trimmed.slice(5).trim();
+                    if (!jsonStr || jsonStr === "[DONE]") continue;
+                    try {
+                      const parsed = JSON.parse(
+                        jsonStr
+                      ) as GeminiGenerateResponse;
+                      const text = extractCandidateText(parsed);
+                      if (text) {
+                        controller.enqueue(text);
+                      }
+                    } catch {
+                      // Skip incomplete SSE JSON chunk
+                    }
+                  }
+                }
+                controller.close();
+              } catch (err) {
+                controller.error(err);
+              } finally {
+                cleanup();
+              }
+            },
+            cancel() {
+              cleanup();
+              void reader.cancel().catch(() => null);
+            },
+          });
+
+          return { stream: textStream, model };
+        } catch (err) {
+          cleanup();
+          if (params.signal?.aborted) return null;
+          markCooldown(entry.slotId, model, DEFAULT_TIMEOUT_COOLDOWN_MS);
+          st.lastError =
+            err instanceof Error ? err.message.slice(0, 200) : String(err);
+          void logSystemError({
+            source: "GEMINI",
+            message: `Erreur réseau stream Gemini sur ${model}`,
+            detail: st.lastError,
+          });
+          break;
+        }
       }
     }
   }

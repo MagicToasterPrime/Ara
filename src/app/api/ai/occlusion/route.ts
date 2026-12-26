@@ -1,11 +1,15 @@
 import { NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
 import { readExtractedImageBuffer } from "@/lib/course-images";
+import { runWithUserGeminiKey } from "@/lib/gemini-free";
 import {
   detectSchemaOcclusions,
   type RawDetectedTextBox,
 } from "@/lib/schema-occlusion";
-import { getSystemSettings } from "@/lib/system-settings";
+import {
+  getSystemSettings,
+  hydrateAdminGeminiKeys,
+} from "@/lib/system-settings";
 
 export const dynamic = "force-dynamic";
 
@@ -59,22 +63,30 @@ export async function POST(req: Request) {
       );
     }
 
+    await hydrateAdminGeminiKeys();
     const settings = await getSystemSettings();
     const allowAi =
       Boolean(settings.userAiAndSpixEnabled) && body.useAiRefinement !== false;
 
-    const result = await detectSchemaOcclusions({
-      imageBuffer,
-      imageBase64,
-      mimeType,
-      pdfTextBoxes: Array.isArray(body.pdfTextBoxes)
-        ? body.pdfTextBoxes
-        : undefined,
-      contextText: body.contextText,
-      slideTitle: body.slideTitle,
-      useAiRefinement: allowAi,
-      shouldStop: () => req.signal.aborted,
-    });
+    const rawByokHeader = settings.geminiByokEnabled
+      ? (req.headers.get("x-ara-gemini-key") || "").trim()
+      : "";
+    const userByokKey = rawByokHeader.length >= 10 ? rawByokHeader : null;
+
+    const result = await runWithUserGeminiKey(userByokKey, () =>
+      detectSchemaOcclusions({
+        imageBuffer,
+        imageBase64,
+        mimeType,
+        pdfTextBoxes: Array.isArray(body.pdfTextBoxes)
+          ? body.pdfTextBoxes
+          : undefined,
+        contextText: body.contextText,
+        slideTitle: body.slideTitle,
+        useAiRefinement: allowAi,
+        shouldStop: () => req.signal.aborted,
+      })
+    );
 
     return NextResponse.json(result);
   } catch (err) {

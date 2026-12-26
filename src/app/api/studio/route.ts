@@ -19,8 +19,12 @@ import {
   type PageImageInput,
   type StudioArtifactKind,
 } from "@/lib/studio";
+import { runWithUserGeminiKey } from "@/lib/gemini-free";
 import { synthesizeImageFallbackChunks } from "@/lib/visual-quiz-generator";
-import { getSystemSettings } from "@/lib/system-settings";
+import {
+  getSystemSettings,
+  hydrateAdminGeminiKeys,
+} from "@/lib/system-settings";
 
 export async function GET(req: Request) {
   const user = await getCurrentUser();
@@ -428,6 +432,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Non authentifié" }, { status: 401 });
   }
 
+  await hydrateAdminGeminiKeys();
   const settings = await getSystemSettings();
   if (!settings.userAiAndSpixEnabled) {
     return NextResponse.json(
@@ -439,6 +444,11 @@ export async function POST(req: Request) {
       { status: 403 }
     );
   }
+
+  const rawByokHeader = settings.geminiByokEnabled
+    ? (req.headers.get("x-ara-gemini-key") || "").trim()
+    : "";
+  const userByokKey = rawByokHeader.length >= 10 ? rawByokHeader : null;
 
   await ensureStudioSchema();
 
@@ -458,13 +468,15 @@ export async function POST(req: Request) {
           };
 
           try {
-            const res = await executeStudioGeneration({
-              user,
-              body,
-              onProgress: (percent, label) => {
-                emit({ type: "progress", percent, label });
-              },
-            });
+            const res = await runWithUserGeminiKey(userByokKey, () =>
+              executeStudioGeneration({
+                user,
+                body,
+                onProgress: (percent, label) => {
+                  emit({ type: "progress", percent, label });
+                },
+              })
+            );
 
             if (!res.ok) {
               emit({
@@ -507,7 +519,9 @@ export async function POST(req: Request) {
       });
     }
 
-    const res = await executeStudioGeneration({ user, body });
+    const res = await runWithUserGeminiKey(userByokKey, () =>
+      executeStudioGeneration({ user, body })
+    );
     if (!res.ok) {
       return NextResponse.json(
         { error: res.error, ...(res.code ? { code: res.code } : {}) },
